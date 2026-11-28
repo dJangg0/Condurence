@@ -199,7 +199,7 @@ pub fn instructions(graph: &OrchestrationGraph, node: &GraphNode, repo_root: &Pa
 
     for skill in &node.data.skills {
         out.push_str(&format!("## Skill: {skill}\n"));
-        match resolve_skill(repo_root, skill) {
+        match resolve_skill(repo_root, skill).or_else(|| builtin_skill(skill).map(str::to_string)) {
             Some(text) => out.push_str(text.trim()),
             None => out.push_str(&format!(
                 "(No skill file found at .orchestrator/skills/{skill}.md; apply the name as guidance.)"
@@ -341,6 +341,27 @@ pub fn resolve_skill(repo_root: &Path, name: &str) -> Option<String> {
         candidates.push(data.join("skills").join(format!("{name}.md")));
     }
     candidates.iter().find_map(|path| std::fs::read_to_string(path).ok())
+}
+
+/// Built-in guidance for the starter topology's skills, used when no skill file exists on
+/// disk. The files remain the override: anything in `.orchestrator/skills/<name>.md` (or the
+/// global fallback) wins over these defaults.
+pub fn builtin_skill(name: &str) -> Option<&'static str> {
+    match name {
+        "spec-planner" => Some(
+            "Break the user's goal into small, verifiable tasks before delegating. \
+             Each task states what to do, its acceptance criteria, and the files it may touch. \
+             Order tasks so dependencies come first, keep each one scoped to a single agent, \
+             and record the ordered plan with `plan_tasks` once the user approves it.",
+        ),
+        "task-router" => Some(
+            "Route every piece of work to the team member whose Topology role fits it, using the \
+             `delegate_to_*` / `verify_with_*` / `escalate_to_*` tools. Delegate by planned task id \
+             once a plan exists, wait for dependencies to be accepted, and summarize each result \
+             for the user instead of redoing the work yourself.",
+        ),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,14 +552,16 @@ pub fn invocation_with_access(
             })
         }
         AgentProvider::Gemini => {
-            // This provider runs Google's Antigravity CLI (`agy`), which replaced the Gemini CLI
-            // after Google retired its Sign in with Google for it. `agy` has no documented
-            // GEMINI_CLI_HOME equivalent and reads MCP servers from mcp_config.json, not
-            // settings.json, so the home written below does not reach it: delegated Gemini runs
-            // currently start without the bridge.
+            // This provider runs Google's Antigravity CLI (`agy`). `agy` reads its MCP
+            // servers from `~/.gemini/config/mcp_config.json` (there is no
+            // `GEMINI_CLI_HOME` equivalent and `--settings` rejects `mcpServers`), so
+            // each instance gets an ephemeral HOME whose `.gemini` symlinks the user's
+            // credentials and merges in the orchestrator's bridge server. Setting HOME
+            // (rather than a narrower env var) is what redirects that lookup, as
+            // verified against `agy mcp list`.
             let home = run_dir.join(format!("{stem}-home"));
             let user_gemini = crate::runtime::home_dir().map(|dir| dir.join(".gemini"));
-            prepare_gemini_home(&home.join(".gemini"), user_gemini.as_deref(), &server)?;
+            prepare_agy_home(&home, user_gemini.as_deref(), &server)?;
             let full = join_prompt(system, prompt);
             let mut args = Vec::new();
             match mode {
@@ -549,14 +572,20 @@ pub fn invocation_with_access(
                 }
                 Mode::Headless => {
                     args.extend(["-p".into(), full, "--mode".into(), "accept-edits".into()]);
+                    // A headless child has no operator to approve tool calls, so its
+                    // own `report_task_result` must not wait on a permission prompt.
+                    // This mirrors `--auto` (opencode) and the pre-approved MCP tools
+                    // for Claude/Codex headless runs.
+                    args.push("--dangerously-skip-permissions".into());
                 }
             }
             // agy has no trust flag: workspace trust is asked once, on first launch.
             push_model(&mut args, model, "--model");
+            push_agy_effort(&mut args, effort);
             Ok(Invocation {
                 program: provider.binary().into(),
                 args,
-                env: vec![("GEMINI_CLI_HOME".into(), home.to_string_lossy().into_owned())],
+                env: vec![("HOME".into(), home.to_string_lossy().into_owned())],
                 result_file: None,
                 cleanup: vec![home],
             })
@@ -606,38 +635,81 @@ pub fn invocation_with_access(
     }
 }
 
-/// Builds the ephemeral `.gemini` directory for one Gemini instance. Every entry of the user's
-/// real directory is symlinked (credentials are shared, never copied) except settings.json,
-/// which is merged with the orchestrator's MCP server.
-pub fn prepare_gemini_home(target: &Path, user_dir: Option<&Path>, server: &Value) -> AppResult<()> {
-    std::fs::create_dir_all(target)?;
-    let mut settings = json!({});
+/// Builds the ephemeral HOME for one `agy` (Antigravity CLI) instance. `agy` reads MCP
+/// servers from `$HOME/.gemini/config/mcp_config.json`, so the ephemeral home's `.gemini`
+/// symlinks the user's credentials and merges the orchestrator's bridge server into a
+/// per-instance `mcp_config.json`. Credentials are shared via symlinks, never copied, so
+/// token refreshes land in the user's real files.
+pub fn prepare_agy_home(ephemeral_home: &Path, user_dir: Option<&Path>, server: &Value) -> AppResult<()> {
+    let target = ephemeral_home.join(".gemini");
+    let target_config = target.join("config");
+    std::fs::create_dir_all(&target_config)?;
     if let Some(user_dir) = user_dir {
         if let Ok(entries) = std::fs::read_dir(user_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
+                // `config/` holds `mcp_config.json` and is merged below, not linked wholesale.
+                if name == "config" {
+                    continue;
+                }
+                // `settings.json` carries no MCP servers for `agy`; copy the user's own
+                // settings through unchanged when present.
                 if name == "settings.json" {
                     if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                        settings = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+                        let _ = std::fs::write(target.join("settings.json"), text);
                     }
                     continue;
                 }
                 link_into(&entry.path(), &target.join(&name))?;
             }
         }
+        // Merge per-file inside `config/`: keep the user's other entries, replace only
+        // `mcp_config.json` with the user's servers plus the orchestrator's bridge.
+        let user_config = user_dir.join("config");
+        if let Ok(entries) = std::fs::read_dir(&user_config) {
+            for entry in entries.flatten() {
+                if entry.file_name() == "mcp_config.json" {
+                    continue;
+                }
+                link_into(&entry.path(), &target_config.join(entry.file_name()))?;
+            }
+        }
+        let mut mcp_config = user_config
+            .join("mcp_config.json")
+            .checked_read_as_json()
+            .unwrap_or_else(|| json!({}));
+        if !mcp_config.is_object() {
+            mcp_config = json!({});
+        }
+        let mut servers = mcp_config
+            .get("mcpServers")
+            .cloned()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        servers[SERVER_KEY] = server.clone();
+        mcp_config["mcpServers"] = servers;
+        std::fs::write(
+            target_config.join("mcp_config.json"),
+            serde_json::to_string_pretty(&mcp_config)?,
+        )?;
+    } else {
+        std::fs::write(
+            target_config.join("mcp_config.json"),
+            serde_json::to_string_pretty(&json!({ "mcpServers": { SERVER_KEY: server } }))?,
+        )?;
     }
-    if !settings.is_object() {
-        settings = json!({});
-    }
-    let mut servers = settings
-        .get("mcpServers")
-        .cloned()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    servers[SERVER_KEY] = server.clone();
-    settings["mcpServers"] = servers;
-    std::fs::write(target.join("settings.json"), serde_json::to_string_pretty(&settings)?)?;
     Ok(())
+}
+
+/// Reads a file as JSON when it exists. `None` when the file is missing or not valid JSON.
+trait CheckedRead {
+    fn checked_read_as_json(&self) -> Option<Value>;
+}
+
+impl CheckedRead for Path {
+    fn checked_read_as_json(&self) -> Option<Value> {
+        std::fs::read_to_string(self).ok().and_then(|text| serde_json::from_str(&text).ok())
+    }
 }
 
 #[cfg(unix)]
@@ -660,6 +732,18 @@ fn push_model(args: &mut Vec<String>, model: &str, flag: &str) {
     if !model.is_empty() {
         args.push(flag.into());
         args.push(model.into());
+    }
+}
+
+/// Reasoning effort for `agy`. Only the levels its `--effort` flag accepts are passed;
+/// anything else falls back to the CLI's default rather than failing the launch.
+fn push_agy_effort(args: &mut Vec<String>, effort: &str) {
+    match effort.trim() {
+        level @ ("low" | "medium" | "high" | "xhigh" | "max") => {
+            args.push("--effort".into());
+            args.push(level.into());
+        }
+        _ => {}
     }
 }
 
@@ -931,42 +1015,101 @@ mod tests {
         assert_eq!(headless.args[0], "-p");
         assert!(headless.args.windows(2).any(|pair| pair == ["--mode", "accept-edits"]), "headless runs auto-accept edits");
         assert!(headless.args.windows(2).any(|pair| pair == ["--model", "gemini-x"]));
+        assert!(headless.args.contains(&"--dangerously-skip-permissions".to_string()), "a headless child cannot answer permission prompts");
         assert!(!headless.args.contains(&"--skip-trust".to_string()), "agy has no --skip-trust");
+        assert!(headless.env.iter().any(|(key, _)| key == "HOME"), "agy reads MCP from $HOME/.gemini/config/mcp_config.json");
+        assert!(!headless.env.iter().any(|(key, _)| key == "GEMINI_CLI_HOME"), "agy has no GEMINI_CLI_HOME equivalent");
 
         let interactive = invocation(AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "do it", &bridge, dir.path()).unwrap();
         assert_eq!(interactive.args[0], "-i");
         assert!(!interactive.args.contains(&"--mode".to_string()));
+        assert!(!interactive.args.contains(&"--dangerously-skip-permissions".to_string()), "the interactive root keeps its permission prompts");
+    }
+
+    #[test]
+    fn gemini_effort_passes_only_levels_agy_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = BridgeAddress {
+            exe: &exe,
+            port: 4000,
+            run_id: "run1",
+            instance_id: "senior-dev.1",
+            token: "t",
+        };
+        let high = invocation(AgentProvider::Gemini, Mode::Headless, "", "high", "SYS", "do it", &bridge, dir.path()).unwrap();
+        assert!(high.args.windows(2).any(|pair| pair == ["--effort", "high"]), "{:?}", high.args);
+        let ultra = invocation(AgentProvider::Gemini, Mode::Headless, "", "ultra", "SYS", "do it", &bridge, dir.path()).unwrap();
+        assert!(!ultra.args.contains(&"--effort".to_string()), "unsupported levels fall back to the CLI default: {:?}", ultra.args);
     }
 
     #[cfg(unix)]
     #[test]
-    fn gemini_home_links_credentials_and_merges_mcp_settings() {
+    fn agy_home_links_credentials_and_merges_mcp_config() {
         let user = tempfile::tempdir().unwrap();
         let user_gemini = user.path().join(".gemini");
-        std::fs::create_dir_all(&user_gemini).unwrap();
+        std::fs::create_dir_all(user_gemini.join("config")).unwrap();
         std::fs::write(user_gemini.join("google_accounts.json"), r#"{"active":"me@example.com"}"#).unwrap();
         std::fs::write(
             user_gemini.join("settings.json"),
-            r#"{"model":{"name":"gemini-x"},"mcpServers":{"other":{"command":"other-tool"}}}"#,
+            r#"{"model":{"name":"gemini-x"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_gemini.join("config").join("mcp_config.json"),
+            r#"{"mcpServers":{"other":{"command":"other-tool"}}}"#,
         )
         .unwrap();
 
         let run = tempfile::tempdir().unwrap();
-        let target = run.path().join("home").join(".gemini");
+        let home = run.path().join("n.1-home");
         let server = json!({ "command": "/bin/condurence", "args": ["--mcp-bridge"] });
-        prepare_gemini_home(&target, Some(&user_gemini), &server).unwrap();
+        prepare_agy_home(&home, Some(&user_gemini), &server).unwrap();
 
+        let target = home.join(".gemini");
         // Credentials are linked, not copied, so token refreshes land in the user's real file.
         let linked = std::fs::symlink_metadata(target.join("google_accounts.json")).unwrap();
         assert!(linked.file_type().is_symlink());
         assert!(std::fs::read_to_string(target.join("google_accounts.json")).unwrap().contains("me@example.com"));
 
-        // Settings are a merged copy: the user's keys survive and the orchestrator is added.
+        // The user's own settings pass through untouched: MCP lives in mcp_config.json, not here.
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(target.join("settings.json")).unwrap()).unwrap();
         assert_eq!(settings["model"]["name"], "gemini-x");
-        assert_eq!(settings["mcpServers"]["other"]["command"], "other-tool");
-        assert_eq!(settings["mcpServers"][SERVER_KEY]["command"], "/bin/condurence");
-        assert!(!std::fs::symlink_metadata(target.join("settings.json")).unwrap().file_type().is_symlink());
+        assert!(settings.get("mcpServers").is_none());
+
+        // mcp_config.json is a merged copy: the user's servers survive and the bridge is added.
+        let mcp: Value = serde_json::from_str(&std::fs::read_to_string(target.join("config").join("mcp_config.json")).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["other"]["command"], "other-tool");
+        assert_eq!(mcp["mcpServers"][SERVER_KEY]["command"], "/bin/condurence");
+        assert!(!std::fs::symlink_metadata(target.join("config").join("mcp_config.json")).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn starter_skills_have_builtin_guidance_until_their_files_exist() {
+        assert!(builtin_skill("spec-planner").unwrap().contains("plan_tasks"));
+        assert!(builtin_skill("task-router").unwrap().contains("delegate_to_"));
+        assert!(builtin_skill("unknown-skill").is_none());
+        // Files on disk still win over the builtins (checked in `instructions`).
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resolve_skill(dir.path(), "spec-planner").is_none());
+    }
+
+    #[test]
+    fn topology_names_the_users_selected_model_not_a_hardcoded_one() {
+        let mut graph = default_graph();
+        for node in graph.nodes.iter_mut().filter(|n| n.id == "ceo") {
+            node.data.provider = AgentProvider::Gemini;
+            node.data.model = "gemini-4-hydrogen-low".into();
+        }
+        let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
+        let text = instructions(&graph, ceo, Path::new("/repo"), false);
+        assert!(text.contains("agy gemini-4-hydrogen-low"), "{text}");
+        assert!(text.contains("(you)"), "{text}");
+        // The orchestrator's tools are provider-independent: the same CEO still plans
+        // and delegates once its bridge is attached.
+        let tools = tool_descriptors(&graph, "ceo", false);
+        assert!(tools.iter().any(|t| t["name"] == PLAN_TOOL), "{tools:?}");
+        assert!(tools.iter().any(|t| t["name"] == "delegate_to_senior-dev"), "{tools:?}");
     }
 
     #[test]

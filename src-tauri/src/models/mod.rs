@@ -1,9 +1,10 @@
 //! Model choices for each agent provider, for the topology inspector's model dropdown.
 //!
 //! Where a CLI can tell us what it offers, that is the source of truth: Codex keeps a cache of
-//! the models available to the signed-in account, and OpenCode has a `models` command. Claude
-//! and Gemini cannot list models, so they get a short curated list. The dropdown always keeps a
-//! "Custom…" entry, so a model missing here can still be typed in.
+//! the models available to the signed-in account, OpenCode has a `models` command, and `agy`
+//! lists the Antigravity models for the signed-in account. Claude cannot list models, so it
+//! gets a short curated list. The dropdown always keeps a "Custom…" entry, so a model missing
+//! here can still be typed in.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -48,10 +49,46 @@ pub fn opencode_fallback_models() -> Vec<ModelOption> {
         .collect()
 }
 
-/// The Antigravity CLI's default model, the only slug Google's docs state. `agy models` lists the
-/// rest for the signed-in account, and the dropdown's Custom entry takes any other.
+/// Fallback when `agy models` is unavailable, so the dropdown is never empty. Mirrors the
+/// Hydrogen family `agy models` lists, plus the Neon default.
 pub fn gemini_models() -> Vec<ModelOption> {
-    vec![option("gemini-4-neon", "Gemini 4 Neon", Some("default"))]
+    vec![
+        option("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", None),
+        option("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", None),
+        option("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", None),
+        option("gemini-4-neon", "Gemini 4 Neon", Some("default")),
+    ]
+}
+
+/// `agy models` prints one `<slug>\t<label>` per line after a `Fetching...` header.
+pub fn parse_agy_models(text: &str) -> Vec<ModelOption> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.to_lowercase().starts_with("fetching") {
+            continue;
+        }
+        let (id, label) = match line.split_once('\t') {
+            Some((id, label)) => (id.trim().to_string(), label.trim().to_string()),
+            None => {
+                let mut parts = line.split_whitespace();
+                match (parts.next(), parts.collect::<Vec<_>>().join(" ")) {
+                    (Some(id), label) if !label.trim().is_empty() => (id.to_string(), label),
+                    _ => continue,
+                }
+            }
+        };
+        if id.is_empty()
+            || label.trim().is_empty()
+            || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+        {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            out.push(option(&id, label.trim(), None));
+        }
+    }
+    out
 }
 
 /// Models from Codex's `models_cache.json`: the ones its own picker lists, in its own order.
@@ -107,7 +144,22 @@ fn codex_cache_path(home: &Path) -> PathBuf {
 pub async fn list_models(provider: AgentProvider, binary: Option<&Path>, home: &Path) -> Vec<ModelOption> {
     match provider {
         AgentProvider::Claude => claude_models(),
-        AgentProvider::Gemini => gemini_models(),
+        AgentProvider::Gemini => {
+            let discovered = match binary {
+                None => vec![],
+                Some(binary) => {
+                    let mut command = Command::new(binary);
+                    command.arg("models").env("NO_COLOR", "1").stdin(Stdio::null()).kill_on_drop(true);
+                    match tokio::time::timeout(LIST_TIMEOUT, command.output()).await {
+                        Ok(Ok(output)) if output.status.success() => {
+                            parse_agy_models(&String::from_utf8_lossy(&output.stdout))
+                        }
+                        _ => vec![],
+                    }
+                }
+            };
+            if discovered.is_empty() { gemini_models() } else { discovered }
+        }
         AgentProvider::Codex => std::fs::read_to_string(codex_cache_path(home))
             .map(|text| parse_codex_cache(&text))
             .unwrap_or_default(),
@@ -168,6 +220,22 @@ mod tests {
         let text = "anthropic/claude-sonnet-5-5\nopenai/gpt-6.2-sol\n\nLoading models...\nanthropic/claude-sonnet-5-5\n$(rm -rf)/x y\n";
         let ids: Vec<String> = parse_opencode_models(text).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["anthropic/claude-sonnet-5-5", "openai/gpt-6.2-sol"]);
+    }
+
+    #[test]
+    fn agy_output_skips_the_fetching_header_and_dedupes() {
+        let text = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n";
+        let ids: Vec<String> = parse_agy_models(text).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]);
+        let labels: Vec<String> = parse_agy_models(text).into_iter().map(|m| m.label).collect();
+        assert_eq!(labels[0], "Gemini 4 Hydrogen (High)");
+    }
+
+    #[test]
+    fn gemini_fallback_lists_the_hydrogen_family() {
+        let ids: Vec<String> = gemini_models().into_iter().map(|m| m.id).collect();
+        assert!(ids.contains(&"gemini-4-hydrogen-low".to_string()), "{ids:?}");
+        assert!(ids.contains(&"gemini-4-hydrogen-high".to_string()), "{ids:?}");
     }
 
     #[tokio::test]
