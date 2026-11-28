@@ -30,8 +30,8 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
    ```bash
    git clone https://github.com/dJangg0/Condurrence.git
    cd Condurrence
-   npm install
-   npm run tauri dev
+   pnpm install
+   pnpm tauri dev
    ```
 
    The first run compiles the Rust dependencies, which can take several minutes. Later runs start in seconds, and a Condurence window opens.
@@ -42,7 +42,7 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 
 ## Requirements
 
-- Node.js 22+ and npm
+- Node.js 22+ and pnpm (`corepack enable`, or `brew install pnpm`)
 - Rust stable (`rustup`)
 - git
 - macOS: Xcode Command Line Tools. Windows is not yet verified (see Status).
@@ -52,16 +52,16 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 ## Run
 
 ```bash
-npm install
-npm run tauri dev       # launches the desktop app
-npm run tauri build     # production bundle
+pnpm install
+pnpm tauri dev          # launches the desktop app
+pnpm tauri build        # production bundle
 ```
 
 ## Test
 
 ```bash
-npm test                 # frontend: topology conversion and validation
-npm run typecheck
+pnpm test                # frontend: topology conversion and validation
+pnpm typecheck
 cd src-tauri && cargo test
 ```
 
@@ -76,8 +76,8 @@ A delegated agent's `completed` report is a claim. The repository's **gates** de
 ```json
 {
   "gates": [
-    { "id": "typecheck", "command": "npm run typecheck" },
-    { "id": "test", "command": "npm test", "timeoutSec": 900 }
+    { "id": "typecheck", "command": "pnpm typecheck" },
+    { "id": "test", "command": "pnpm test", "timeoutSec": 900 }
   ]
 }
 ```
@@ -129,7 +129,7 @@ cd src-tauri && cargo test --test orchestration_e2e live_eval -- --ignored --noc
 
 ## Troubleshooting
 
-- **"'claude' was not found on your PATH":** Condurence imports your login shell's `PATH` at startup. Check that the CLI runs in a new terminal, then restart the app. To pin a binary instead, set `OPENCONDUCTOR_<PROVIDER>_BIN`, for example `OPENCONDUCTOR_CLAUDE_BIN=/path/to/claude npm run tauri dev`. The providers are `CLAUDE`, `CODEX`, `AGY` (the Gemini provider) and `OPENCODE`. The GitHub CLI pins the same way, with `OPENCONDUCTOR_GH_BIN`.
+- **"'claude' was not found on your PATH":** Condurence imports your login shell's `PATH` at startup. Check that the CLI runs in a new terminal, then restart the app. To pin a binary instead, set `OPENCONDUCTOR_<PROVIDER>_BIN`, for example `OPENCONDUCTOR_CLAUDE_BIN=/path/to/claude pnpm tauri dev`. The providers are `CLAUDE`, `CODEX`, `AGY` (the Gemini provider) and `OPENCODE`. The GitHub CLI pins the same way, with `OPENCONDUCTOR_GH_BIN`.
 - **Rust build fails on macOS:** run `xcode-select --install`, then open a new terminal.
 - **Port 1420 is in use:** another dev server is running. Stop it, because Vite is set to `strictPort`.
 - **Workspace creation fails in a new repository:** make at least one commit first.
