@@ -264,12 +264,13 @@ fn has_delegate_routes(graph: &OrchestrationGraph, node_id: &str) -> bool {
         .any(|edge| edge.source == node_id && edge.data.relation_type == RelationType::DelegatesTo)
 }
 
-/// The CEO starts in plan mode: a Claude root with a team to delegate to. It proposes its plan and
-/// waits for the user's approval before it acts, so delegation waits on that approval too. A root
-/// with no team is a single agent and starts as it always did. Other providers have no verified
-/// plan mode here, so they are asked for the same flow in their instructions instead.
+/// The CEO starts in plan mode: a root with a team to delegate to, on a provider with a plan mode. It
+/// proposes its plan and waits for the user's approval before it acts, so delegation waits on that
+/// approval too. A root with no team is a single agent and starts as it always did. Claude uses its
+/// `--permission-mode plan`, and Antigravity (`agy`) its `--mode plan`, as its own help lists. Codex
+/// and OpenCode have no plan mode, so they are asked for the same flow in their instructions instead.
 pub fn starts_in_plan_mode(graph: &OrchestrationGraph, node: &GraphNode) -> bool {
-    node.data.provider == AgentProvider::Claude && has_delegate_routes(graph, &node.id)
+    matches!(node.data.provider, AgentProvider::Claude | AgentProvider::Gemini) && has_delegate_routes(graph, &node.id)
 }
 
 /// Every agent in the run and every route between them, so each agent knows the whole team it
@@ -569,6 +570,10 @@ pub fn invocation_with_access(
                     if !full.is_empty() {
                         args.extend(["-i".into(), full]);
                     }
+                    // Plan mode, as `agy --help` lists it: the session proposes and asks before it acts.
+                    if plan {
+                        args.extend(["--mode".into(), "plan".into()]);
+                    }
                 }
                 Mode::Headless => {
                     args.extend(["-p".into(), full, "--mode".into(), "accept-edits".into()]);
@@ -779,16 +784,48 @@ mod tests {
     }
 
     #[test]
-    fn a_non_claude_root_is_not_told_it_starts_in_plan_mode() {
+    fn a_root_without_a_plan_mode_is_asked_to_propose_a_plan_in_words() {
+        for provider in [AgentProvider::Codex, AgentProvider::Opencode] {
+            let mut graph = default_graph();
+            let ceo = graph.nodes.iter_mut().find(|n| n.id == "ceo").unwrap();
+            ceo.data.provider = provider;
+            let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
+            assert!(!starts_in_plan_mode(&graph, ceo), "{provider:?}");
+            let text = instructions(&graph, ceo, Path::new("/repo"), false);
+            assert!(!text.contains("You start in plan mode"), "{provider:?}: {text}");
+            assert!(text.contains("propose a plan"), "{provider:?}: {text}");
+            assert!(text.contains("Summarize each delegated result"), "{provider:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn an_antigravity_ceo_starts_in_its_own_plan_mode_and_the_flag_reaches_the_cli() {
         let mut graph = default_graph();
         let ceo = graph.nodes.iter_mut().find(|n| n.id == "ceo").unwrap();
-        ceo.data.provider = AgentProvider::Codex;
-        let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
-        assert!(!starts_in_plan_mode(&graph, ceo));
-        let text = instructions(&graph, ceo, Path::new("/repo"), false);
-        assert!(!text.contains("You start in plan mode"), "{text}");
-        assert!(text.contains("propose a plan"), "{text}");
-        assert!(text.contains("Summarize each delegated result"), "{text}");
+        ceo.data.provider = AgentProvider::Gemini;
+        let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap().clone();
+        assert!(starts_in_plan_mode(&graph, &ceo));
+        let text = instructions(&graph, &ceo, Path::new("/repo"), false);
+        assert!(text.contains("You start in plan mode"), "{text}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = BridgeAddress { exe: &exe, port: 4000, run_id: "run1", instance_id: "ceo.0", token: "t" };
+        let planned = invocation_with_access(
+            AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "plan it", &bridge, dir.path(), AccessLevel::ReadWrite, true,
+        )
+        .unwrap();
+        assert!(planned.args.windows(2).any(|pair| pair == ["--mode", "plan"]), "{:?}", planned.args);
+        let unplanned = invocation_with_access(
+            AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "plan it", &bridge, dir.path(), AccessLevel::ReadWrite, false,
+        )
+        .unwrap();
+        assert!(!unplanned.args.contains(&"plan".to_string()), "{:?}", unplanned.args);
+        let headless = invocation_with_access(
+            AgentProvider::Gemini, Mode::Headless, "", "", "SYS", "do it", &bridge, dir.path(), AccessLevel::ReadWrite, true,
+        )
+        .unwrap();
+        assert!(!headless.args.windows(2).any(|pair| pair == ["--mode", "plan"]), "a delegated child is never in plan mode: {:?}", headless.args);
     }
 
     #[test]

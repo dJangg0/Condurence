@@ -12,7 +12,13 @@ import {
   type WorktreeMode,
 } from "../types/orchestration";
 import { ModelPicker } from "./ModelPicker";
-import { MAX_RETRIES_LIMIT, type AgentFlowNode, type RoutingFlowEdge } from "../lib/graph";
+import {
+  DEFAULT_SILENCE_TIMEOUT_SEC,
+  MAX_RETRIES_LIMIT,
+  MAX_SILENCE_TIMEOUT_SEC,
+  type AgentFlowNode,
+  type RoutingFlowEdge,
+} from "../lib/graph";
 
 const FIELD =
   "w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm text-zinc-100 outline-none focus:border-indigo-500";
@@ -222,6 +228,21 @@ export function EdgeInspector({
           max={MAX_RETRIES_LIMIT}
           value={data.maxRetries}
           onChange={(e) => onChange({ maxRetries: Number.parseInt(e.target.value, 10) || 0 })}
+        />
+      </Field>
+
+      <Field
+        label="Silence limit (seconds)"
+        hint={`If the agent prints nothing for this long and is not waiting on another agent, the runtime stops it and counts the attempt as failed. 0 uses the default, ${DEFAULT_SILENCE_TIMEOUT_SEC / 60} minutes.`}
+      >
+        <input
+          className={FIELD}
+          type="number"
+          min={0}
+          max={MAX_SILENCE_TIMEOUT_SEC}
+          step={60}
+          value={data.silenceTimeoutSec ?? 0}
+          onChange={(e) => onChange({ silenceTimeoutSec: Math.max(0, Number.parseInt(e.target.value, 10) || 0) })}
         />
       </Field>
 

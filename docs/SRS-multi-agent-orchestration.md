@@ -155,6 +155,9 @@ The Rust backend shall invoke installed CLI binaries using provider-specific ada
 | **FR-EXEC-03** | Must | **Cycle & Retry Enforcement:** The router shall track `edge_attempts` per `edge_id` in `ExecutionContext`. When an invocation exceeds `edge.maxRetries`, the router shall not spawn the target agent and shall instead return a structured error message instructing the caller to escalate or summarize the blocker.<br>*Verification:* Unit test verifying graceful refusal on attempt `maxRetries + 1`. |
 | **FR-EXEC-04** | Must | **Global Run Cancellation:** Clicking **Stop Run** in the UI shall trigger a `tokio_util::sync::CancellationToken`, immediately terminating all active PTY process trees associated with `run_id` and cleaning up temporary MCP config directories.<br>*Verification:* Process table inspection on macOS/Windows confirming zero surviving child processes after cancellation. |
 | **FR-EXEC-05** | Must | **Execution Audit Log Persistence:** All edge invocations, input payloads, timestamps, retry counts, and returned summaries shall be persisted in `~/.condurence/state.db` for post-run inspection.<br>*Verification:* SQLite query check after completing a multi-hop run. |
+| **FR-EXEC-06** | Should | **Silent-Agent Watchdog:** A delegated agent whose terminal prints nothing for the edge's `silenceTimeoutSec` (default 20 minutes), and which is not waiting on a delegate of its own, shall be stopped. The attempt shall fail with the signature `watchdog: no output`, which counts against the task's `maxRetries` and its stall check, and the stop shall be journaled as a `watchdog` event.<br>*Verification:* End-to-end tests with an agent that never prints, and with an agent that waits on its verifier for longer than its limit. |
+| **FR-EXEC-07** | Should | **Settled Attempts and Retry Evidence:** Every admitted attempt shall end with a journaled task state. An agent that cannot be started shall fail the attempt with a `launch failed` signature, and a handoff the operator rejects shall return its task to open. A malformed call shall be refused before it is charged. A retry's prompt shall include what the previous attempt failed on, quoted.<br>*Verification:* End-to-end tests with provisioning broken, a rejected handoff, a call without a task, and a retry after a failing gate. |
+| **FR-EXEC-08** | Should | **Run Resumption:** A run that is `interrupted` or `stopped` shall be resumable once, as a new run that records `resumed_from`. The new run's plan and each task's attempts and stall state shall be rebuilt from the earlier run's journal. An attempt that was running, or that Stop cut off, shall not be charged. The new root shall be told what was done, and the new integration branch shall start from the earlier one's tip. Resuming shall not change git state, and shall be refused when the earlier run's merged work can no longer be carried over.<br>*Verification:* End-to-end test that stops a run with one task accepted and one running, resumes it, and checks the refusal of the accepted task, the budget of the other, and the carried-over work. |
 
 ### 4.6 Worktree Isolation & Conflict Prevention
 
@@ -266,6 +269,8 @@ The Rust backend shall invoke installed CLI binaries using provider-specific ada
 }
 ```
 
+An edge may also carry an optional `silenceTimeoutSec` (an integer from 1 to 86400) in `data`, the number of seconds the target agent may print nothing before the runtime stops it (see `FR-EXEC-06`). It is omitted when unset, and unset means 20 minutes.
+
 ### 6.2 Agent Node Execution State Machine
 
 ```text
@@ -290,6 +295,6 @@ Aligned with ISO/IEC/IEEE 29148:2018 verification methods (`Inspection`, `Demons
 | `FR-NODE-01` to `05` | `src/components/AgentNode.tsx`, `mcp/compiler.rs` | Inspection & Test | Unit test asserting compiled system prompt markdown and provider flags |
 | `FR-EDGE-01` to `04` | `mcp/compiler.rs`, `mcp/router.rs` | Test | Rust unit tests for schema projection, `maxRetries` cutoff, and parallel fan-out |
 | `FR-MCP-01` to `04` | `mcp/server.rs`, `src-tauri/src/main.rs` | Test | JSON-RPC 2.0 integration test exercising `--mcp-bridge` against mock CLI |
-| `FR-EXEC-01` to `05` | `runtime/mod.rs`, `runtime/state_db.rs` | Demonstration & Test | End-to-end 3-node run (`CEO` → `Senior Dev` ↔ `Debugger`) verified in SQLite |
+| `FR-EXEC-01` to `08` | `runtime/mod.rs`, `runtime/state_db.rs`, `mcp/router.rs`, `mcp/resume.rs`, `pty/manager.rs` | Demonstration & Test | End-to-end 3-node run (`CEO` → `Senior Dev` ↔ `Debugger`) verified in SQLite |
 | `FR-GIT-01` to `03` | `git/worktree.rs` | Test | Concurrent worktree creation stress test on macOS and Windows |
 | `NFR-PERF-*` / `NFR-REL-*` | `pty/process_group.rs`, `env/resolver.rs` | Test & Inspection | OS process-tree teardown test (Job Object / `killpg`) and frame-rate profiling |

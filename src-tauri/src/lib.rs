@@ -80,6 +80,7 @@ pub fn run() {
             ipc::commands::get_pty_history,
             ipc::commands::start_orchestration_run,
             ipc::commands::stop_orchestration_run,
+            ipc::commands::resume_orchestration_run,
             ipc::commands::resolve_approval_gate,
             ipc::commands::list_run_events,
             ipc::commands::list_runs,

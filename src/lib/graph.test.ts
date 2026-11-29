@@ -104,6 +104,36 @@ describe("reasoning effort", () => {
   });
 });
 
+describe("silence limit", () => {
+  it("survives the canvas round trip, and is left out of the saved file while unset", () => {
+    const limited = structuredClone(sample);
+    limited.edges[0].data.silenceTimeoutSec = 300;
+    const flow = toFlow(limited);
+    expect(fromFlow(flow.nodes, flow.edges, "isolated")).toEqual(limited);
+
+    // An edge that never set one keeps the saved shape it always had.
+    const plain = toFlow(sample);
+    expect(Object.keys(fromFlow(plain.nodes, plain.edges, "isolated").edges[0].data)).not.toContain("silenceTimeoutSec");
+
+    // Typing 0 into the inspector goes back to "unset", not to a limit of zero.
+    const cleared = toFlow(limited);
+    cleared.edges[0].data = { ...cleared.edges[0].data!, silenceTimeoutSec: 0 };
+    expect(fromFlow(cleared.nodes, cleared.edges, "isolated")).toEqual(sample);
+  });
+
+  it("is validated like the backend does", () => {
+    const edgeWith = (silenceTimeoutSec: number): OrchestrationGraph => ({
+      ...sample,
+      edges: [{ ...sample.edges[0], data: { ...sample.edges[0].data, silenceTimeoutSec } }],
+    });
+    expect(validateGraph(edgeWith(0))).toEqual([]);
+    expect(validateGraph(edgeWith(24 * 60 * 60))).toEqual([]);
+    expect(validateGraph(edgeWith(24 * 60 * 60 + 1)).some((p) => p.includes("silenceTimeoutSec"))).toBe(true);
+    expect(validateGraph(edgeWith(-5)).some((p) => p.includes("silenceTimeoutSec"))).toBe(true);
+    expect(validateGraph(edgeWith(1.5)).some((p) => p.includes("silenceTimeoutSec"))).toBe(true);
+  });
+});
+
 describe("validateGraph", () => {
   it("accepts the sample topology", () => {
     expect(validateGraph(sample)).toEqual([]);

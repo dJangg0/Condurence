@@ -53,6 +53,28 @@ describe("applyLedgerEvent", () => {
     expect(ledger.plan[1].state).toBe("pending");
   });
 
+  it("shows why an operator turned a handoff down, and puts the task back to pending", () => {
+    let ledger = applyLedgerEvent(EMPTY_LEDGER, "plan", planned, null);
+    ledger = applyLedgerEvent(
+      ledger,
+      "task",
+      { stream: "e1#a", taskId: "a", task: "a", state: "running", attempt: 1, remaining: 2 },
+      "senior-dev",
+    );
+    expect(ledger.plan[0].state).toBe("running");
+    ledger = applyLedgerEvent(
+      ledger,
+      "task",
+      { stream: "e1#a", taskId: "a", task: "a", state: "open", status: "rejected", attempt: 1, remaining: 2, reason: "the operator rejected this handoff" },
+      "senior-dev",
+    );
+    expect(ledger.plan[0].state).toBe("pending");
+    expect(ledger.attempts[0]).toMatchObject({ state: "open", reason: "the operator rejected this handoff" });
+    // The next call on the task starts clean.
+    ledger = applyLedgerEvent(ledger, "task", { stream: "e1#a", taskId: "a", task: "a", state: "running", attempt: 2, remaining: 1 }, "senior-dev");
+    expect(ledger.attempts[0].reason).toBeNull();
+  });
+
   it("marks a stalled task in the plan and clears the reason of later calls", () => {
     let ledger = applyLedgerEvent(EMPTY_LEDGER, "plan", planned, null);
     ledger = applyLedgerEvent(

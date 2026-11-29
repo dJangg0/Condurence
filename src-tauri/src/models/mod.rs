@@ -1,10 +1,10 @@
 //! Model choices for each agent provider, for the topology inspector's model dropdown.
 //!
-//! Where a CLI can tell us what it offers, that is the source of truth: Codex keeps a cache of
-//! the models available to the signed-in account, OpenCode has a `models` command, and `agy`
-//! lists the Antigravity models for the signed-in account. Claude cannot list models, so it
-//! gets a short curated list. The dropdown always keeps a "Custom…" entry, so a model missing
-//! here can still be typed in.
+//! Where a CLI can tell us what it offers, that is the source of truth: Codex prints its model
+//! catalog, Antigravity (`agy`) lists the models the signed-in account can use, and OpenCode has
+//! a `models` command. Claude Code cannot list models, so it gets a curated list of every current
+//! Claude model plus aliases that follow the latest of each family. The dropdown always keeps a
+//! "Custom…" entry, so a model missing here can still be typed in.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -30,23 +30,43 @@ fn option(id: &str, label: &str, note: Option<&str>) -> ModelOption {
     ModelOption { id: id.into(), label: label.into(), note: note.map(str::to_string) }
 }
 
-/// Claude Code cannot list models, so these are the current Claude 5 family.
+/// Claude Code cannot list models, so this is every current Claude model it can run. The aliases
+/// come first: Claude Code resolves each to the latest model of its family, so they stay correct
+/// as new models ship. Mythos models are limited to verified organizations.
 pub fn claude_models() -> Vec<ModelOption> {
     vec![
+        option("fable", "Fable (latest)", Some("follows the newest Fable")),
+        option("opus", "Opus (latest)", Some("follows the newest Opus")),
+        option("sonnet", "Sonnet (latest)", Some("follows the newest Sonnet")),
+        option("haiku", "Haiku (latest)", Some("follows the newest Haiku")),
         option("claude-fable-5-2", "Fable 5.2", Some("most capable")),
+        option("claude-mythos-5-2", "Mythos 5.2", Some("verified organizations only")),
+        option("claude-fable-5-1", "Fable 5.1", None),
+        option("claude-mythos-5-1", "Mythos 5.1", Some("verified organizations only")),
+        option("claude-fable-5", "Fable 5", None),
         option("claude-opus-5-5", "Opus 5.5", None),
+        option("claude-opus-5", "Opus 5", None),
+        option("claude-opus-4-8", "Opus 4.8", None),
+        option("claude-opus-4-7", "Opus 4.7", None),
+        option("claude-opus-4-6", "Opus 4.6", None),
         option("claude-sonnet-5-5", "Sonnet 5.5", Some("balanced")),
+        option("claude-sonnet-5", "Sonnet 5", None),
+        option("claude-sonnet-4-6", "Sonnet 4.6", None),
         option("claude-haiku-5-5", "Haiku 5.5", Some("fastest and cheapest")),
+        option("claude-haiku-4-5", "Haiku 4.5", None),
     ]
 }
 
 /// Shown for OpenCode when `opencode models` is unavailable, so its dropdown is never empty.
-/// OpenCode names models `provider/model`.
+/// OpenCode names models `provider/model`. Kept to the four models it offered before the Claude
+/// list grew, so OpenCode's choices are unchanged.
 pub fn opencode_fallback_models() -> Vec<ModelOption> {
-    claude_models()
-        .into_iter()
-        .map(|model| ModelOption { id: format!("anthropic/{}", model.id), ..model })
-        .collect()
+    vec![
+        option("anthropic/claude-fable-5-2", "Fable 5.2", Some("most capable")),
+        option("anthropic/claude-opus-5-5", "Opus 5.5", None),
+        option("anthropic/claude-sonnet-5-5", "Sonnet 5.5", Some("balanced")),
+        option("anthropic/claude-haiku-5-5", "Haiku 5.5", Some("fastest and cheapest")),
+    ]
 }
 
 /// Fallback when `agy models` is unavailable, so the dropdown is never empty. Mirrors the
@@ -60,35 +80,22 @@ pub fn gemini_models() -> Vec<ModelOption> {
     ]
 }
 
-/// `agy models` prints one `<slug>\t<label>` per line after a `Fetching...` header.
+/// `agy models` prints one `id<TAB>label` line per model the signed-in account can use. Lines
+/// without a tab, such as a status header, are skipped.
 pub fn parse_agy_models(text: &str) -> Vec<ModelOption> {
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if line.to_lowercase().starts_with("fetching") {
-            continue;
-        }
-        let (id, label) = match line.split_once('\t') {
-            Some((id, label)) => (id.trim().to_string(), label.trim().to_string()),
-            None => {
-                let mut parts = line.split_whitespace();
-                match (parts.next(), parts.collect::<Vec<_>>().join(" ")) {
-                    (Some(id), label) if !label.trim().is_empty() => (id.to_string(), label),
-                    _ => continue,
-                }
+    text.lines()
+        .filter_map(|line| {
+            let (id, label) = line.split_once('\t')?;
+            let (id, label) = (id.trim(), label.trim());
+            let valid = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.:".contains(c));
+            if !valid {
+                return None;
             }
-        };
-        if id.is_empty()
-            || label.trim().is_empty()
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
-        {
-            continue;
-        }
-        if seen.insert(id.clone()) {
-            out.push(option(&id, label.trim(), None));
-        }
-    }
-    out
+            Some(option(id, if label.is_empty() { id } else { label }, None))
+        })
+        .filter(|model| seen.insert(model.id.clone()))
+        .collect()
 }
 
 /// Models from Codex's `models_cache.json`: the ones its own picker lists, in its own order.
@@ -139,44 +146,43 @@ fn codex_cache_path(home: &Path) -> PathBuf {
     }
 }
 
+/// Runs `<binary> <args>` and returns its stdout. `None` when there is no binary, the command
+/// fails, or it runs past `LIST_TIMEOUT`.
+async fn run_cli(binary: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(binary?);
+    command.args(args).env("NO_COLOR", "1").stdin(Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout(LIST_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
+        _ => None,
+    }
+}
+
 /// The models to offer for `provider`. `binary` is the provider CLI, when installed. An empty
 /// list means "none known": the dropdown then offers Default and Custom only.
 pub async fn list_models(provider: AgentProvider, binary: Option<&Path>, home: &Path) -> Vec<ModelOption> {
     match provider {
         AgentProvider::Claude => claude_models(),
         AgentProvider::Gemini => {
-            let discovered = match binary {
-                None => vec![],
-                Some(binary) => {
-                    let mut command = Command::new(binary);
-                    command.arg("models").env("NO_COLOR", "1").stdin(Stdio::null()).kill_on_drop(true);
-                    match tokio::time::timeout(LIST_TIMEOUT, command.output()).await {
-                        Ok(Ok(output)) if output.status.success() => {
-                            parse_agy_models(&String::from_utf8_lossy(&output.stdout))
-                        }
-                        _ => vec![],
-                    }
-                }
-            };
+            let discovered = run_cli(binary, &["models"]).await.map(|text| parse_agy_models(&text)).unwrap_or_default();
             if discovered.is_empty() { gemini_models() } else { discovered }
         }
-        AgentProvider::Codex => std::fs::read_to_string(codex_cache_path(home))
-            .map(|text| parse_codex_cache(&text))
-            .unwrap_or_default(),
+        AgentProvider::Codex => {
+            // `codex debug models` renders the same catalog the CLI itself uses, so it is current
+            // even when the cache has not been refreshed since a new model shipped.
+            let live = run_cli(binary, &["debug", "models"])
+                .await
+                .map(|text| parse_codex_cache(&text))
+                .unwrap_or_default();
+            if !live.is_empty() {
+                return live;
+            }
+            std::fs::read_to_string(codex_cache_path(home))
+                .map(|text| parse_codex_cache(&text))
+                .unwrap_or_default()
+        }
         AgentProvider::Opencode => {
-            let discovered = match binary {
-                None => vec![],
-                Some(binary) => {
-                    let mut command = Command::new(binary);
-                    command.arg("models").env("NO_COLOR", "1").stdin(Stdio::null()).kill_on_drop(true);
-                    match tokio::time::timeout(LIST_TIMEOUT, command.output()).await {
-                        Ok(Ok(output)) if output.status.success() => {
-                            parse_opencode_models(&String::from_utf8_lossy(&output.stdout))
-                        }
-                        _ => vec![],
-                    }
-                }
-            };
+            let discovered =
+                run_cli(binary, &["models"]).await.map(|text| parse_opencode_models(&text)).unwrap_or_default();
             if discovered.is_empty() { opencode_fallback_models() } else { discovered }
         }
     }
@@ -187,10 +193,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_list_has_haiku_for_cheap_runs() {
+    fn claude_list_has_every_current_model_and_latest_aliases() {
         let ids: Vec<String> = claude_models().into_iter().map(|m| m.id).collect();
-        assert!(ids.contains(&"claude-haiku-5-5".to_string()));
-        assert_eq!(ids.len(), 4);
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "no duplicate ids");
+        for id in ["fable", "opus", "sonnet", "haiku", "claude-haiku-5-5", "claude-opus-4-6", "claude-haiku-4-5"] {
+            assert!(ids.iter().any(|known| known == id), "missing {id}");
+        }
+        assert!(ids.iter().all(|id| !id.contains('/')), "Claude Code takes bare ids, not provider/model");
+    }
+
+    #[test]
+    fn agy_output_lists_models_and_skips_the_header() {
+        let text = "Fetching available models...\n\
+            gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+            gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n\
+            gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+            \n\
+            bad id\tHas a space\n\
+            gemini-no-label\t\n";
+        let models = parse_agy_models(text);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-4-hydrogen-high", "gemini-3.8-flash-low", "gemini-no-label"]);
+        assert_eq!(models[0].label, "Gemini 4 Hydrogen (High)");
+        assert_eq!(models[2].label, "gemini-no-label", "falls back to the id");
     }
 
     #[test]
@@ -246,5 +272,7 @@ mod tests {
         let fallback = list_models(AgentProvider::Opencode, None, home.path()).await;
         assert_eq!(fallback.len(), 4);
         assert!(fallback.iter().all(|m| m.id.starts_with("anthropic/claude-")), "{fallback:?}");
+        let gemini = list_models(AgentProvider::Gemini, None, home.path()).await;
+        assert_eq!(gemini, gemini_models());
     }
 }

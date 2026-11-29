@@ -141,7 +141,7 @@ fn graph(child_provider: AgentProvider) -> OrchestrationGraph {
         id: "e-ceo-greeter".into(),
         source: "ceo".into(),
         target: "greeter".into(),
-        data: RoutingEdgeData { relation_type: RelationType::DelegatesTo, max_retries: 1, requires_approval: false },
+        data: RoutingEdgeData { relation_type: RelationType::DelegatesTo, max_retries: 1, requires_approval: false, silence_timeout_secs: 0 },
     }];
     condurence_lib::graph::validate(&graph).expect("live graph must validate");
     graph

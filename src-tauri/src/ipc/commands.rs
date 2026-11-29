@@ -484,6 +484,19 @@ pub async fn stop_orchestration_run(runtime: Runtime<'_>, run_id: String) -> App
     runtime.router.stop_run(&run_id).await
 }
 
+/// Continues a run that was interrupted or stopped, as a new run with the earlier one's plan and task
+/// budgets. Returns the new run's id.
+#[tauri::command]
+pub async fn resume_orchestration_run(runtime: Runtime<'_>, run_id: String) -> AppResult<String> {
+    let earlier = runtime
+        .db
+        .run(&run_id)?
+        .ok_or_else(|| AppError::msg(format!("run '{run_id}' does not exist")))?;
+    let root = git::repo_root(Path::new(&earlier.repo_path)).await?;
+    let topology = graph::load(&root)?;
+    runtime.router.resume_run(&run_id, root, topology).await
+}
+
 #[tauri::command]
 pub fn resolve_approval_gate(runtime: Runtime<'_>, run_id: String, edge_id: String, approved: bool) -> AppResult<()> {
     runtime.router.resolve_approval(&run_id, &edge_id, approved)

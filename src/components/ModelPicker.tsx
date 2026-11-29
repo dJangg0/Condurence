@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ipc } from "../lib/ipc";
 import type { AgentProvider, ModelOption } from "../types/orchestration";
+import { unlistedModelNote } from "../lib/models";
 
 const FIELD =
   "w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm text-zinc-100 outline-none focus:border-indigo-500";
@@ -92,6 +93,10 @@ export function ModelPicker({
           onChange={(event) => onChange(event.target.value)}
         />
       ) : null}
+      {custom ? (() => {
+        const note = unlistedModelNote(provider, value, models);
+        return note ? <p className="text-[11px] text-amber-300/90">{note}</p> : null;
+      })() : null}
       {models !== null && models.length === 0 ? (
         <p className="text-[11px] text-zinc-500">No model list is available for this provider. Use Default or Custom.</p>
       ) : null}

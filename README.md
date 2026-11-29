@@ -30,8 +30,8 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
    ```bash
    git clone https://github.com/dJangg0/Condurrence.git
    cd Condurrence
-   npm install
-   npm run tauri dev
+   pnpm install
+   pnpm tauri dev
    ```
 
    The first run compiles the Rust dependencies, which can take several minutes. Later runs start in seconds, and a Condurence window opens.
@@ -42,7 +42,7 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 
 ## Requirements
 
-- Node.js 22+ and npm
+- Node.js 22+ and pnpm (`corepack enable`, or `brew install pnpm`)
 - Rust stable (`rustup`)
 - git
 - macOS: Xcode Command Line Tools. Windows is not yet verified (see Status).
@@ -52,16 +52,16 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 ## Run
 
 ```bash
-npm install
-npm run tauri dev       # launches the desktop app
-npm run tauri build     # production bundle
+pnpm install
+pnpm tauri dev          # launches the desktop app
+pnpm tauri build        # production bundle
 ```
 
 ## Test
 
 ```bash
-npm test                 # frontend: topology conversion and validation
-npm run typecheck
+pnpm test                # frontend: topology conversion and validation
+pnpm typecheck
 cd src-tauri && cargo test
 ```
 
@@ -76,8 +76,8 @@ A delegated agent's `completed` report is a claim. The repository's **gates** de
 ```json
 {
   "gates": [
-    { "id": "typecheck", "command": "npm run typecheck" },
-    { "id": "test", "command": "npm test", "timeoutSec": 900 }
+    { "id": "typecheck", "command": "pnpm typecheck" },
+    { "id": "test", "command": "pnpm test", "timeoutSec": 900 }
   ]
 }
 ```
@@ -94,9 +94,20 @@ Retries are counted per **task**, not per edge for the whole run:
 - The same failure signature twice in a row **stalls** the task, and further attempts are refused until someone changes the plan. The signature is the failing gate and its last output line with digits masked, or the agent's own `failure_signature`.
 - A named task whose gates passed is **accepted**, and retrying it under the same id is refused.
 
+## Self-healing and resume
+
+When something goes wrong inside a run, the runtime deals with it itself, and it never touches git to do so: it does not reset, pull or push.
+
+- **Silent agents.** A delegated agent that prints nothing for 20 minutes, and is not waiting on a delegate of its own, is hung, for example on a prompt nobody can answer. The runtime stops it and fails the attempt with the signature `watchdog: no output`, so a second hang stalls the task. Set a different limit on an edge with its **Silence limit** (`silenceTimeoutSec` in `graph.json`). Zero or unset means 20 minutes. Each stop appears in the run log. The root session you converse with is interactive, so it is never stopped this way.
+- **Attempts always end.** An agent that could not be started, because its worktree could not be made or its CLI was missing, fails the attempt with a `launch failed` signature that the caller can read. A handoff you reject returns its task to open. Either way the plan never shows a task running with nobody on it. A call that is missing a required field is refused before it costs an attempt.
+- **Retries carry evidence.** A retry's prompt ends with what the previous attempt failed on: the failing gate's output, the merge conflict, or the agent's own account.
+- **Resume.** When a run was interrupted, because the app quit, or stopped, **Resume last run** continues it as a new run. Its plan and each task's attempts and stall state are rebuilt from the earlier run's journal, so accepted tasks stay accepted. An attempt that was running when the run ended, or that Stop cut off, is not counted against its task. The orchestrator is told what was already done. The new run's integration branch starts from the earlier one's tip, so accepted work is still there. A run can be resumed once. Resuming is refused when the earlier run's merged work is on a branch that no longer exists, because it could not be carried over.
+
 ## Roles, plans and worktrees
 
 - **Access.** Each agent has `access`: `read-write` (default) or `read-only`. A read-only agent cannot edit files. Claude runs with its edit and shell tools denied, and Codex in its read-only sandbox. Gemini and OpenCode have no read-only mode that is verified here, so for them the runtime's check is the only enforcement. After every read-only run the runtime compares the worktree with its state before the run. A change fails the attempt, whatever the agent reported. The default "Debugger & QA" is read-only: it reviews and reports, and the developer makes the fix.
+- **Plan mode.** A CEO with a team starts in its provider's plan mode: `--permission-mode plan` on Claude, and `--mode plan` on Antigravity, which `agy --help` lists. Codex and OpenCode have no plan mode here, so they are asked to propose a plan in words instead.
+- **Models.** A node's model is passed to its CLI as one argument, so it must be one word of up to 120 characters. Whether the CLI knows the name is for the CLI to decide when the run starts. For Codex, OpenCode and Antigravity the inspector warns when a name is not in the list the CLI reports. Claude's list is curated, so Claude names are not checked.
 - **Plans.** The orchestrator can call `plan_tasks` to set the tasks, in order, with what each depends on. Once a run has a plan, every delegation must name a planned task with a `task_id`, and a task waits until the tasks it depends on are accepted. A started task keeps its state through a replan, and a task that has started cannot be dropped.
 - **Worktrees.** An isolated agent works in its own branch. Its accepted work is committed and merged into the run's integration branch (`oc/<run>/integration`), one merge at a time, and the next isolated agent starts from that branch's tip. A conflicting merge fails the attempt and names the files, so a retry under the same `task_id` starts from the current tip. A shared agent writes directly in its caller's worktree. A shared worktree takes one writer at a time: a second writer is refused while the first runs, and readers cannot share it with a writer.
 - **The run log.** The Tasks tab on the orchestration canvas shows the plan, each attempt with its budget, its state, why a call was refused, the signature of a repeated failure, and the merge result.
@@ -129,7 +140,7 @@ cd src-tauri && cargo test --test orchestration_e2e live_eval -- --ignored --noc
 
 ## Troubleshooting
 
-- **"'claude' was not found on your PATH":** Condurence imports your login shell's `PATH` at startup. Check that the CLI runs in a new terminal, then restart the app. To pin a binary instead, set `OPENCONDUCTOR_<PROVIDER>_BIN`, for example `OPENCONDUCTOR_CLAUDE_BIN=/path/to/claude npm run tauri dev`. The providers are `CLAUDE`, `CODEX`, `AGY` (the Gemini provider) and `OPENCODE`. The GitHub CLI pins the same way, with `OPENCONDUCTOR_GH_BIN`.
+- **"'claude' was not found on your PATH":** Condurence imports your login shell's `PATH` at startup. Check that the CLI runs in a new terminal, then restart the app. To pin a binary instead, set `OPENCONDUCTOR_<PROVIDER>_BIN`, for example `OPENCONDUCTOR_CLAUDE_BIN=/path/to/claude pnpm tauri dev`. The providers are `CLAUDE`, `CODEX`, `AGY` (the Gemini provider) and `OPENCODE`. The GitHub CLI pins the same way, with `OPENCONDUCTOR_GH_BIN`.
 - **Rust build fails on macOS:** run `xcode-select --install`, then open a new terminal.
 - **Port 1420 is in use:** another dev server is running. Stop it, because Vite is set to `strictPort`.
 - **Workspace creation fails in a new repository:** make at least one commit first.
@@ -155,8 +166,9 @@ Each delegated handoff runs headless in a visible PTY with an injected `report_t
 ## Status and known limits
 
 - **Provider adapters:** flags for Claude, Codex, Gemini and OpenCode were checked against each CLI's `--help` output and, for the environment variables, against the CLI sources. No live run against an authenticated subscription has been done yet.
-- **Permissions in delegated runs:** headless Claude uses `--permission-mode acceptEdits`, so shell commands such as test runs may be denied. Headless OpenCode uses `--auto`, which auto-approves every permission request. Worktree isolation limits the blast radius, but this is a real trust decision.
-- **Gemini sign-in:** Google ended "Sign in with Google" for the Gemini CLI on June 18, 2026, so the Gemini provider now runs `agy`. Sign in by running `agy` once from a terminal. Each `agy` run gets an ephemeral `HOME` whose `.gemini` symlinks your credentials and merges Condurence's MCP bridge into `config/mcp_config.json`, so `plan_tasks` and `delegate_to_*` are available to any CEO model.
+- **Permissions in delegated runs:** headless Claude uses `--permission-mode acceptEdits`, so shell commands such as test runs may be denied. Headless OpenCode uses `--auto`, and headless Antigravity uses `--dangerously-skip-permissions`, which auto-approve every permission request. Worktree isolation limits the blast radius, but this is a real trust decision.
+- **Gemini sign-in:** Google ended "Sign in with Google" for the Gemini CLI on June 18, 2026, so the Gemini provider now runs `agy`. Sign in by running `agy` once from a terminal. Each `agy` run gets an ephemeral `HOME` whose `.gemini` symlinks your credentials and merges Condurence's MCP bridge into `config/mcp_config.json`, so `plan_tasks` and `delegate_to_*` are available to an Antigravity CEO too. The `HOME` lookup was checked against `agy mcp list`.
 - **Windows:** type-checked for `x86_64-pc-windows-msvc` but not run. Process-tree teardown uses `taskkill /T` rather than Job Objects, and `.cmd` shims are launched through `cmd.exe`.
+- **Resume:** a resumed run starts a new orchestrator session. The earlier conversation is not carried over, so the orchestrator relies on the summary the runtime gives it. The watchdog counts any terminal output as activity, so an agent that keeps redrawing a spinner while it is hung is not stopped.
 - **Escalation:** the root orchestrator is interactive, so `escalates_to` into the root starts a fresh headless instance of the root's provider with the escalation context.
 - **Merging:** squash-merged branches are not ancestors of their target, so `git branch -d` keeps them. Removing a workspace therefore never discards unmerged work.

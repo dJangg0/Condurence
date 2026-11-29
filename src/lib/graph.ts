@@ -13,6 +13,11 @@ export type RoutingFlowEdge = Edge<RoutingEdgeData>;
 
 export const NODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 export const MAX_RETRIES_LIMIT = 20;
+/** Mirrors `MAX_MODEL_NAME_CHARS` in `src-tauri/src/graph/mod.rs`. */
+export const MAX_MODEL_NAME_CHARS = 120;
+/** Mirror `DEFAULT_SILENCE_TIMEOUT_SECS` and `MAX_SILENCE_TIMEOUT_SECS` in `src-tauri/src/graph/mod.rs`. */
+export const DEFAULT_SILENCE_TIMEOUT_SEC = 20 * 60;
+export const MAX_SILENCE_TIMEOUT_SEC = 24 * 60 * 60;
 
 export function defaultAgentData(name = "New agent"): AgentNodeData {
   return {
@@ -93,6 +98,8 @@ export function fromFlow(
         relationType: edge.data?.relationType ?? "delegates_to",
         maxRetries: edge.data?.maxRetries ?? 0,
         requiresApproval: edge.data?.requiresApproval ?? false,
+        // Left out while unset, as the backend leaves it out, so saving does not touch a topology that never used it.
+        ...(edge.data?.silenceTimeoutSec ? { silenceTimeoutSec: edge.data.silenceTimeoutSec } : {}),
       },
     })),
   };
@@ -109,6 +116,9 @@ export function validateGraph(graph: OrchestrationGraph): string[] {
     if (ids.has(node.id)) problems.push(`Duplicate node id "${node.id}".`);
     ids.add(node.id);
     if (!node.data.name.trim()) problems.push(`Node "${node.id}" needs a name.`);
+    if (/[\s\u0000-\u001f\u007f]/.test(node.data.model) || [...node.data.model].length > MAX_MODEL_NAME_CHARS) {
+      problems.push(`Node "${node.id}" has a model name that must be one word of up to ${MAX_MODEL_NAME_CHARS} characters.`);
+    }
     if (node.data.effort && !(EFFORT_LEVELS as readonly string[]).includes(node.data.effort)) {
       problems.push(`Node "${node.id}" has unknown effort "${node.data.effort}".`);
     }
@@ -123,6 +133,10 @@ export function validateGraph(graph: OrchestrationGraph): string[] {
     if (edge.source === edge.target) problems.push(`Edge "${edge.id}" connects a node to itself.`);
     if (!Number.isInteger(edge.data.maxRetries) || edge.data.maxRetries < 0 || edge.data.maxRetries > MAX_RETRIES_LIMIT) {
       problems.push(`Edge "${edge.id}" maxRetries must be an integer from 0 to ${MAX_RETRIES_LIMIT}.`);
+    }
+    const silence = edge.data.silenceTimeoutSec ?? 0;
+    if (!Number.isInteger(silence) || silence < 0 || silence > MAX_SILENCE_TIMEOUT_SEC) {
+      problems.push(`Edge "${edge.id}" silenceTimeoutSec must be an integer from 0 to ${MAX_SILENCE_TIMEOUT_SEC}.`);
     }
   }
   return problems;

@@ -13,6 +13,7 @@ import { AgentNode } from "./AgentNode";
 import { EdgeFlowContext, FlowEdge } from "./FlowEdge";
 import { EdgeInspector, NodeInspector } from "./Inspector";
 import { ApprovalQueue, RunLogPane, type LogLine } from "./RunPanel";
+import { ResumeRunButton } from "./ResumeRunButton";
 import { RunTabs, type AgentTab } from "./RunTabs";
 import { TaskLedger } from "./TaskLedger";
 import { applyLedgerEvent, EMPTY_LEDGER, ledgerFromEvents, type Ledger } from "../lib/ledger";
@@ -26,6 +27,8 @@ import { transcriptItems } from "../lib/history";
 import { goalSubmit } from "../lib/goalInput";
 import { events, ipc } from "../lib/ipc";
 import { describeHandoff } from "../lib/handoff";
+import { describeResume, describeWatchdog } from "../lib/journal";
+import { resumableRun } from "../lib/resume";
 import {
   applyStatus as applyEdgeStatus,
   applyToolCall,
@@ -83,6 +86,10 @@ function describeJournalEntry(kind: string, payload: Record<string, unknown>, no
       return payload.approved ? "approval granted" : "approval rejected";
     case "handoff":
       return describeHandoff(payload, nodeId);
+    case "watchdog":
+      return describeWatchdog(payload, nodeId);
+    case "resume":
+      return describeResume(payload);
     case "gate": {
       const verdict = payload.passed ? "passed" : payload.timedOut ? "timed out" : `failed (exit ${String(payload.exitCode)})`;
       return `gate ${String(payload.gate)} ${verdict}`;
@@ -480,25 +487,52 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
       // The backend reads the topology from disk, so a dirty canvas must be saved first.
       if (dirty && !(await persist())) return;
       const runId = await ipc.startOrchestrationRun(repoPath, rootId, trimmedGoal);
-      setUsageRunId(runId);
-      setUsage([]);
-      setSessions({});
-      setLog([]);
-      setLedger(EMPTY_LEDGER);
-      setApprovals([]);
-      setEdgeFlow({});
-      setStartedAt({});
-      setSummaries({});
-      setFollow(true);
-      setFocusNodeId(rootId);
-      setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: "idle" } })));
-      setRun({ runId, rootId });
-      // The goal now lives in the run. Clearing the field keeps Enter from sending it again.
-      setGoal("");
-      setNotice({
-        tone: "info",
-        text: `Run started. "${rootId}" is interactive: converse with it in the terminal below. If Claude asks whether you trust the folder, choose "Yes, I trust this folder" (press ↓ then Enter).`,
-      });
+      showRun(
+        runId,
+        rootId,
+        `Run started. "${rootId}" is interactive: converse with it in the terminal below. If Claude asks whether you trust the folder, choose "Yes, I trust this folder" (press ↓ then Enter).`,
+      );
+    } catch (error) {
+      setNotice({ tone: "error", text: String(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Switches the view to a run that has just started, live or resumed, with nothing left from the last one. */
+  const showRun = (runId: string, root: string, notice: string) => {
+    setUsageRunId(runId);
+    setUsage([]);
+    setSessions({});
+    setLog([]);
+    setLedger(EMPTY_LEDGER);
+    setApprovals([]);
+    setEdgeFlow({});
+    setStartedAt({});
+    setSummaries({});
+    setFollow(true);
+    setFocusNodeId(root);
+    setNodes((current) => current.map((node) => ({ ...node, data: { ...node.data, status: "idle" } })));
+    setRun({ runId, rootId: root });
+    // The goal now lives in the run. Clearing the field keeps Enter from sending it again.
+    setGoal("");
+    setNotice({ tone: "info", text: notice });
+  };
+
+  /** Continues the latest run that was interrupted or stopped. The backend rebuilds its plan and task budgets. */
+  const resumeRun = async () => {
+    if (!resumable) return;
+    setBusy(true);
+    try {
+      // The backend reads the topology from disk, so a dirty canvas must be saved first.
+      if (dirty && !(await persist())) return;
+      const runId = await ipc.resumeOrchestrationRun(resumable.id);
+      setRootId(resumable.rootNodeId);
+      showRun(
+        runId,
+        resumable.rootNodeId,
+        `Run resumed. Its plan and task budgets were restored from the earlier run, and "${resumable.rootNodeId}" was told what was already done. Accepted tasks stay accepted. Check the Tasks tab for where each one stands.`,
+      );
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
     } finally {
@@ -558,6 +592,8 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
   const nameOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.data.name ?? nodeId;
   // The run whose changes a toolbar press opens: the live one, else the latest.
   const changesRunId = run?.runId ?? runs[0]?.id ?? null;
+  // The run the Resume button would continue: the latest one, when it was cut short.
+  const resumable = run ? null : resumableRun(runs);
   const changesRun = changesFor ? (runs.find((item) => item.id === changesFor.runId) ?? null) : null;
   // The files the run has changed, for the toolbar button. It follows the agents' edits, the run's
   // journal and the review pane closing, which is where a PR may have been made.
@@ -643,14 +679,17 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
             Stop run
           </button>
         ) : (
-          <button
-            type="button"
-            onClick={() => void startRun()}
-            disabled={busy || nodes.length === 0}
-            className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-          >
-            Run topology
-          </button>
+          <>
+            <ResumeRunButton run={resumable} busy={busy} onResume={() => void resumeRun()} />
+            <button
+              type="button"
+              onClick={() => void startRun()}
+              disabled={busy || nodes.length === 0}
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              Run topology
+            </button>
+          </>
         )}
         <ChangesButton
           count={changeCount}

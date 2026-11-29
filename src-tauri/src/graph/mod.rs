@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,14 @@ use crate::error::{AppError, AppResult};
 pub const GRAPH_RELATIVE_PATH: &str = ".orchestrator/graph.json";
 pub const MAX_NODE_ID_LEN: usize = 32;
 pub const MAX_RETRIES_LIMIT: u32 = 20;
+/// Longest model name a node may use. A name is handed to the provider's CLI as one argument, so it must be
+/// one word: whether the CLI knows the name is for the CLI to say when the run starts.
+pub const MAX_MODEL_NAME_CHARS: usize = 120;
+/// How long a delegated agent may print nothing before the runtime stops it, when its edge does not
+/// say. A single tool call in the common CLIs ends well inside this, so a longer silence means the
+/// agent is hung, for instance on a prompt nobody can answer.
+pub const DEFAULT_SILENCE_TIMEOUT_SECS: u32 = 20 * 60;
+pub const MAX_SILENCE_TIMEOUT_SECS: u32 = 24 * 60 * 60;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +98,28 @@ pub struct RoutingEdgeData {
     pub max_retries: u32,
     #[serde(default)]
     pub requires_approval: bool,
+    /// Seconds the delegated agent may print nothing before the runtime stops it and counts the
+    /// attempt as failed. An agent that is waiting on a delegate of its own is not silent. Zero
+    /// means [`DEFAULT_SILENCE_TIMEOUT_SECS`]. Left out of `graph.json` while unset, so saving a
+    /// topology that does not use it changes nothing.
+    #[serde(default, rename = "silenceTimeoutSec", skip_serializing_if = "is_zero")]
+    pub silence_timeout_secs: u32,
+}
+
+impl RoutingEdgeData {
+    /// How long the agent at the end of this edge may stay silent.
+    pub fn silence_limit(&self) -> Duration {
+        let secs = if self.silence_timeout_secs == 0 {
+            DEFAULT_SILENCE_TIMEOUT_SECS
+        } else {
+            self.silence_timeout_secs
+        };
+        Duration::from_secs(u64::from(secs))
+    }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -234,6 +265,7 @@ pub fn default_graph() -> OrchestrationGraph {
                     relation_type: RelationType::DelegatesTo,
                     max_retries: 3,
                     requires_approval: false,
+                    silence_timeout_secs: 0,
                 },
             },
             GraphEdge {
@@ -244,6 +276,7 @@ pub fn default_graph() -> OrchestrationGraph {
                     relation_type: RelationType::Verifies,
                     max_retries: 3,
                     requires_approval: false,
+                    silence_timeout_secs: 0,
                 },
             },
             GraphEdge {
@@ -254,6 +287,7 @@ pub fn default_graph() -> OrchestrationGraph {
                     relation_type: RelationType::EscalatesTo,
                     max_retries: 2,
                     requires_approval: true,
+                    silence_timeout_secs: 0,
                 },
             },
         ],
@@ -287,6 +321,15 @@ pub fn validate(graph: &OrchestrationGraph) -> AppResult<()> {
         if node.data.name.trim().is_empty() {
             crate::error::bail!("Node '{}' needs a name", node.id);
         }
+        if node.data.model.chars().any(|c| c.is_whitespace() || c.is_control())
+            || node.data.model.chars().count() > MAX_MODEL_NAME_CHARS
+        {
+            crate::error::bail!(
+                "Node '{}' has a model name that must be one word of up to {} characters",
+                node.id,
+                MAX_MODEL_NAME_CHARS
+            );
+        }
         if !node.data.effort.is_empty() && !EFFORT_LEVELS.contains(&node.data.effort.as_str()) {
             crate::error::bail!(
                 "Node '{}' has unknown effort '{}': use one of {}",
@@ -310,6 +353,13 @@ pub fn validate(graph: &OrchestrationGraph) -> AppResult<()> {
         }
         if edge.data.max_retries > MAX_RETRIES_LIMIT {
             crate::error::bail!("Edge '{}' maxRetries must be <= {}", edge.id, MAX_RETRIES_LIMIT);
+        }
+        if edge.data.silence_timeout_secs > MAX_SILENCE_TIMEOUT_SECS {
+            crate::error::bail!(
+                "Edge '{}' silenceTimeoutSec must be <= {}",
+                edge.id,
+                MAX_SILENCE_TIMEOUT_SECS
+            );
         }
     }
     Ok(())
@@ -370,6 +420,58 @@ mod tests {
         }
         let loaded: OrchestrationGraph = serde_json::from_value(value).unwrap();
         assert!(loaded.nodes.iter().all(|n| n.data.effort.is_empty()));
+    }
+
+    #[test]
+    fn an_edge_without_a_silence_limit_uses_the_default_and_is_not_written_out() {
+        let mut graph = default_graph();
+        assert_eq!(graph.edges[0].data.silence_limit(), Duration::from_secs(20 * 60));
+        let json = serde_json::to_value(&graph).unwrap();
+        assert!(
+            json["edges"][0]["data"].get("silenceTimeoutSec").is_none(),
+            "an unset limit must not change saved topology files: {json}"
+        );
+
+        graph.edges[0].data.silence_timeout_secs = 90;
+        assert_eq!(graph.edges[0].data.silence_limit(), Duration::from_secs(90));
+        let json = serde_json::to_value(&graph).unwrap();
+        assert_eq!(json["edges"][0]["data"]["silenceTimeoutSec"], 90);
+        let back: OrchestrationGraph = serde_json::from_value(json).unwrap();
+        assert_eq!(back, graph);
+    }
+
+    #[test]
+    fn a_graph_written_before_the_silence_limit_existed_still_loads() {
+        let value = serde_json::to_value(default_graph()).unwrap();
+        assert!(value["edges"].as_array().unwrap().iter().all(|edge| edge["data"].get("silenceTimeoutSec").is_none()));
+        let loaded: OrchestrationGraph = serde_json::from_value(value).unwrap();
+        assert!(loaded.edges.iter().all(|edge| edge.data.silence_timeout_secs == 0));
+        validate(&loaded).expect("an old topology stays valid");
+    }
+
+    #[test]
+    fn a_silence_limit_beyond_a_day_is_refused() {
+        let mut graph = default_graph();
+        graph.edges[0].data.silence_timeout_secs = MAX_SILENCE_TIMEOUT_SECS;
+        validate(&graph).expect("a day is the longest allowed");
+        graph.edges[0].data.silence_timeout_secs = MAX_SILENCE_TIMEOUT_SECS + 1;
+        let error = validate(&graph).unwrap_err().to_string();
+        assert!(error.contains("silenceTimeoutSec"), "{error}");
+    }
+
+    #[test]
+    fn a_model_name_is_one_word_of_bounded_length() {
+        let mut graph = default_graph();
+        graph.nodes[0].data.model = "claude-sonnet-5-5[1m]".into();
+        validate(&graph).expect("a suffix such as [1m] is part of the name the CLI accepts");
+        graph.nodes[0].data.model = String::new();
+        validate(&graph).expect("empty means the CLI's default");
+
+        for bad in ["gpt 5", "opus\nsonnet", "tab\tname", " leading", &"x".repeat(MAX_MODEL_NAME_CHARS + 1)] {
+            graph.nodes[0].data.model = bad.to_string();
+            let error = validate(&graph).unwrap_err().to_string();
+            assert!(error.contains("must be one word of up to"), "{bad:?}: {error}");
+        }
     }
 
     #[test]
