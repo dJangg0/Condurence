@@ -2632,7 +2632,7 @@ mod tests {
         std::fs::create_dir_all(&real_home).unwrap();
         std::fs::write(real_home.join("oauth_creds.json"), "secret").unwrap();
 
-        // An ephemeral home links the user's real entries, as `prepare_gemini_home` does.
+        // An ephemeral home links the user's real entries, as `prepare_agy_home` does.
         let ephemeral = dir.path().join("n.1.gemini-home");
         std::fs::create_dir_all(&ephemeral).unwrap();
         std::os::unix::fs::symlink(real_home.join("oauth_creds.json"), ephemeral.join("oauth_creds.json")).unwrap();

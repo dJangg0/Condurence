@@ -1317,6 +1317,180 @@ async fn an_attempt_whose_caller_went_away_is_given_back() {
     let _ = harness.router.stop_run(&run_id).await;
 }
 
+/// Stand-in for the `codex`, `agy` and `opencode` CLIs. It does what `FAKE_PROVIDER` does, but it finds its
+/// MCP bridge where each real CLI looks for it: the `-c` overrides for Codex, `$HOME/.gemini/config/
+/// mcp_config.json` for Antigravity, and the file named by `OPENCODE_CONFIG` for OpenCode. It is installed
+/// under the CLI's name, which is how it knows which CLI it stands in for. A missing bridge config makes it
+/// fail before it reports anything, so the test times out instead of passing by accident.
+const FAKE_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, re, subprocess, sys
+
+provider = os.path.basename(sys.argv[0])
+argv = sys.argv[1:]
+joined = " ".join(argv)
+
+def bridge_command():
+    if provider == "codex":
+        command, args = None, []
+        for index, item in enumerate(argv[:-1]):
+            if item != "-c":
+                continue
+            value = argv[index + 1]
+            if value.startswith("mcp_servers.Condurence.command="):
+                command = json.loads(value.split("=", 1)[1])
+            elif value.startswith("mcp_servers.Condurence.args=["):
+                args = json.loads("[" + value.split("=", 1)[1][1:-1] + "]")
+        return command, args
+    if provider == "agy":
+        with open(os.path.join(os.environ["HOME"], ".gemini", "config", "mcp_config.json")) as handle:
+            server = json.load(handle)["mcpServers"]["Condurence"]
+        return server["command"], server["args"]
+    if provider == "opencode":
+        with open(os.environ["OPENCODE_CONFIG"]) as handle:
+            server = json.load(handle)["mcp"]["Condurence"]
+        return server["command"][0], server["command"][1:]
+    raise SystemExit("no bridge config for " + provider)
+
+command, bridge_args = bridge_command()
+bridge = subprocess.Popen([command] + bridge_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+counter = [0]
+
+def rpc(method, params=None, notify=False):
+    message = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if not notify:
+        counter[0] += 1
+        message["id"] = counter[0]
+    bridge.stdin.write(json.dumps(message) + "\n")
+    bridge.stdin.flush()
+    if notify:
+        return None
+    return json.loads(bridge.stdout.readline())
+
+def call(tool, arguments):
+    reply = rpc("tools/call", {"name": tool, "arguments": arguments})
+    return reply.get("result", reply.get("error"))
+
+rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-" + provider, "version": "0"}})
+rpc("notifications/initialized", notify=True)
+tools = rpc("tools/list")["result"]["tools"]
+
+headless = (provider == "codex" and argv[:1] == ["exec"]) or (provider == "agy" and "-p" in argv) or (provider == "opencode" and argv[:1] == ["run"])
+if headless:
+    with open("README.md", "a") as handle:
+        handle.write("\ngreeting: hello, world\n")
+    call("report_task_result", {"status": "completed", "summary": "Added greeting line to README.md"})
+    sys.exit(0)
+
+count_match = re.search(r"DELEGATE=(\d+)", joined)
+count = int(count_match.group(1)) if count_match else 1
+task_match = re.search(r"TASK_ID=(\S+)", joined)
+results = []
+for _ in range(count):
+    arguments = {"task": "Add a greeting line to README.md", "acceptance_criteria": "README contains greeting"}
+    if task_match:
+        arguments["task_id"] = task_match.group(1)
+    results.append(call("delegate_to_senior-dev", arguments))
+with open("orchestrator-log.json", "w") as handle:
+    json.dump({"argv": argv, "tools": [tool["name"] for tool in tools], "results": results}, handle)
+sys.exit(0)
+"#;
+
+/// Installs the stand-in CLI as `name` in `dir` and points the router at it, through the same
+/// `CONDURENCE_<NAME>_BIN` pin a user would set. Returns its path.
+fn install_fake_cli(dir: &Path, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, FAKE_CLI).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var(format!("CONDURENCE_{}_BIN", name.to_uppercase()), &path);
+    path
+}
+
+/// One goal run through a stand-in CLI, and what the orchestrator saw of it.
+struct Delegation {
+    /// The arguments the orchestrator was launched with.
+    argv: Vec<String>,
+    /// The tools the orchestrator was offered.
+    tools: Vec<String>,
+    /// Its tool results, as `(isError, parsed result, raw text)`.
+    results: Vec<(bool, Value, String)>,
+    repo: PathBuf,
+    run_id: String,
+    /// Keeps the repository on disk for as long as the checks read it.
+    _dir: tempfile::TempDir,
+}
+
+/// Runs `goal` where the orchestrator and its developer both use `provider`, through the stand-in CLI
+/// installed as `name`. The caller holds `HARNESS`, as every test that starts a run does.
+async fn delegate_with(provider: AgentProvider, name: &str, goal: &str) -> Delegation {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = install_fake_cli(dir.path(), name);
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db, &cli);
+    let repo = make_repo(dir.path(), &format!("{name}-ceo"));
+    let mut graph = two_node_graph(3, false);
+    for node in graph.nodes.iter_mut() {
+        node.data.provider = provider;
+    }
+    let (run_id, results) = delegate_through(&harness, &repo, graph, goal).await;
+    let log: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("orchestrator-log.json")).unwrap()).unwrap();
+    let strings = |value: &Value| -> Vec<String> {
+        value.as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect()
+    };
+    Delegation {
+        argv: strings(&log["argv"]),
+        tools: strings(&log["tools"]),
+        results,
+        repo,
+        run_id,
+        _dir: dir,
+    }
+}
+
+/// A Codex orchestrator and developer: the orchestrator reaches the bridge through Codex's `-c` overrides,
+/// delegates, and the developer's isolated work lands on the integration branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_ceo_delegates_through_the_bridge() {
+    let _serial = HARNESS.lock().await;
+    let run = delegate_with(AgentProvider::Codex, "codex", "DELEGATE=1 add a greeting").await;
+    assert!(run.tools.contains(&"delegate_to_senior-dev".to_string()), "the orchestrator sees its team: {:?}", run.tools);
+    assert!(run.tools.contains(&"plan_tasks".to_string()), "{:?}", run.tools);
+    let (error, parsed, text) = &run.results[0];
+    assert!(!error, "{text}");
+    assert_eq!(parsed["status"], "completed", "{text}");
+    assert_eq!(parsed["merge"]["state"], "merged", "{text}");
+    assert_eq!(parsed["merge"]["into"], format!("oc/{}/integration", &run.run_id[..8]));
+    let landed = git_show(&run.repo, &format!("{}:README.md", parsed["merge"]["into"].as_str().unwrap()));
+    assert!(landed.contains("greeting: hello, world"), "the developer's work reached the integration branch: {landed}");
+}
+
+/// An Antigravity orchestrator: it finds the bridge in its ephemeral HOME, and it is launched in its own
+/// plan mode (`--mode plan`), which is what Claude's plan mode is for an orchestrator with a team.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_ceo_delegates_through_the_bridge_in_plan_mode() {
+    let _serial = HARNESS.lock().await;
+    let run = delegate_with(AgentProvider::Gemini, "agy", "DELEGATE=1 add a greeting").await;
+    assert!(run.tools.contains(&"delegate_to_senior-dev".to_string()), "the bridge was found in its HOME: {:?}", run.tools);
+    assert!(run.argv.windows(2).any(|pair| pair == ["--mode", "plan"]), "the orchestrator starts in plan mode: {:?}", run.argv);
+    let (error, parsed, text) = &run.results[0];
+    assert!(!error, "{text}");
+    assert_eq!(parsed["status"], "completed", "{text}");
+    assert_eq!(parsed["merge"]["state"], "merged", "{text}");
+}
+
+/// An OpenCode orchestrator: the bridge comes from the config file named by `OPENCODE_CONFIG`. OpenCode has
+/// no plan mode here, so the orchestrator is not launched in one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opencode_ceo_delegates_through_the_bridge() {
+    let _serial = HARNESS.lock().await;
+    let run = delegate_with(AgentProvider::Opencode, "opencode", "DELEGATE=1 add a greeting").await;
+    assert!(run.tools.contains(&"delegate_to_senior-dev".to_string()), "{:?}", run.tools);
+    assert!(!run.argv.iter().any(|arg| arg == "--mode"), "opencode has no plan mode here: {:?}", run.argv);
+    let (error, parsed, text) = &run.results[0];
+    assert!(!error, "{text}");
+    assert_eq!(parsed["status"], "completed", "{text}");
+}
+
 /// One scripted scenario of the eval suite. The fake CLI does what the goal's markers say, so every
 /// scenario has a known right answer, and the suite checks the runtime against it.
 struct EvalCase {

@@ -14,6 +14,9 @@ use crate::error::{AppError, AppResult};
 pub const GRAPH_RELATIVE_PATH: &str = ".orchestrator/graph.json";
 pub const MAX_NODE_ID_LEN: usize = 32;
 pub const MAX_RETRIES_LIMIT: u32 = 20;
+/// Longest model name a node may use. A name is handed to the provider's CLI as one argument, so it must be
+/// one word: whether the CLI knows the name is for the CLI to say when the run starts.
+pub const MAX_MODEL_NAME_CHARS: usize = 120;
 /// How long a delegated agent may print nothing before the runtime stops it, when its edge does not
 /// say. A single tool call in the common CLIs ends well inside this, so a longer silence means the
 /// agent is hung, for instance on a prompt nobody can answer.
@@ -318,6 +321,15 @@ pub fn validate(graph: &OrchestrationGraph) -> AppResult<()> {
         if node.data.name.trim().is_empty() {
             crate::error::bail!("Node '{}' needs a name", node.id);
         }
+        if node.data.model.chars().any(|c| c.is_whitespace() || c.is_control())
+            || node.data.model.chars().count() > MAX_MODEL_NAME_CHARS
+        {
+            crate::error::bail!(
+                "Node '{}' has a model name that must be one word of up to {} characters",
+                node.id,
+                MAX_MODEL_NAME_CHARS
+            );
+        }
         if !node.data.effort.is_empty() && !EFFORT_LEVELS.contains(&node.data.effort.as_str()) {
             crate::error::bail!(
                 "Node '{}' has unknown effort '{}': use one of {}",
@@ -445,6 +457,21 @@ mod tests {
         graph.edges[0].data.silence_timeout_secs = MAX_SILENCE_TIMEOUT_SECS + 1;
         let error = validate(&graph).unwrap_err().to_string();
         assert!(error.contains("silenceTimeoutSec"), "{error}");
+    }
+
+    #[test]
+    fn a_model_name_is_one_word_of_bounded_length() {
+        let mut graph = default_graph();
+        graph.nodes[0].data.model = "claude-sonnet-5-5[1m]".into();
+        validate(&graph).expect("a suffix such as [1m] is part of the name the CLI accepts");
+        graph.nodes[0].data.model = String::new();
+        validate(&graph).expect("empty means the CLI's default");
+
+        for bad in ["gpt 5", "opus\nsonnet", "tab\tname", " leading", &"x".repeat(MAX_MODEL_NAME_CHARS + 1)] {
+            graph.nodes[0].data.model = bad.to_string();
+            let error = validate(&graph).unwrap_err().to_string();
+            assert!(error.contains("must be one word of up to"), "{bad:?}: {error}");
+        }
     }
 
     #[test]
