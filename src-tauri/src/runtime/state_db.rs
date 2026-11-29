@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS runs (
     goal TEXT NOT NULL,
     status TEXT NOT NULL,
     started_ms INTEGER NOT NULL,
-    ended_ms INTEGER
+    ended_ms INTEGER,
+    resumed_from TEXT
 );
 CREATE TABLE IF NOT EXISTS run_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,6 +102,8 @@ pub struct RunRecord {
     pub status: String,
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
+    /// The run this one continues, when it was started by resuming an interrupted or stopped run.
+    pub resumed_from: Option<String>,
 }
 
 pub struct StateDb {
@@ -148,6 +151,13 @@ impl StateDb {
         if !has_pid {
             conn.execute("ALTER TABLE pty_sessions ADD COLUMN pid INTEGER", [])?;
             conn.execute("ALTER TABLE pty_sessions ADD COLUMN pid_started TEXT", [])?;
+        }
+        // Databases created before runs could be resumed lack the link to the run they continue.
+        let has_resumed_from = conn
+            .prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'resumed_from'")?
+            .exists([])?;
+        if !has_resumed_from {
+            conn.execute("ALTER TABLE runs ADD COLUMN resumed_from TEXT", [])?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -226,24 +236,47 @@ impl StateDb {
         Ok(())
     }
 
+    /// Records a run that continues `from`, unless `from` has already been resumed by a run that did
+    /// not fail to start. The check and the insert are one statement, so two resumes started together
+    /// cannot both go ahead. Returns whether the run was recorded.
+    pub fn insert_resumed_run(
+        &self,
+        run_id: &str,
+        from: &str,
+        repo_path: &str,
+        root_node_id: &str,
+        goal: &str,
+        started_ms: i64,
+    ) -> AppResult<bool> {
+        let inserted = self.conn().execute(
+            "INSERT INTO runs (id, repo_path, root_node_id, goal, status, started_ms, resumed_from)
+             SELECT ?1, ?2, ?3, ?4, 'running', ?5, ?6
+             WHERE NOT EXISTS (SELECT 1 FROM runs WHERE resumed_from = ?6 AND status != 'failed')",
+            params![run_id, repo_path, root_node_id, goal, started_ms, from],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// One run, or `None` if it is unknown.
+    pub fn run(&self, run_id: &str) -> AppResult<Option<RunRecord>> {
+        let conn = self.conn();
+        let found = conn
+            .query_row(
+                &format!("{RUN_COLUMNS} WHERE id = ?1"),
+                params![run_id],
+                run_from_row,
+            )
+            .optional()?;
+        Ok(found)
+    }
+
     /// Runs started from `repo_path`, newest first.
     pub fn list_runs(&self, repo_path: &str, limit: i64) -> AppResult<Vec<RunRecord>> {
         let conn = self.conn();
-        let mut statement = conn.prepare(
-            "SELECT id, repo_path, root_node_id, goal, status, started_ms, ended_ms FROM runs
-             WHERE repo_path = ?1 ORDER BY started_ms DESC, id DESC LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![repo_path, limit], |row| {
-            Ok(RunRecord {
-                id: row.get(0)?,
-                repo_path: row.get(1)?,
-                root_node_id: row.get(2)?,
-                goal: row.get(3)?,
-                status: row.get(4)?,
-                started_ms: row.get(5)?,
-                ended_ms: row.get(6)?,
-            })
-        })?;
+        let mut statement = conn.prepare(&format!(
+            "{RUN_COLUMNS} WHERE repo_path = ?1 ORDER BY started_ms DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(params![repo_path, limit], run_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -303,6 +336,28 @@ impl StateDb {
         let mut events = rows.collect::<Result<Vec<_>, _>>()?;
         events.reverse();
         Ok(events)
+    }
+
+    /// Every event of a run, oldest first. Unlike `list_events` it has no limit, because a resumed run
+    /// is rebuilt from the whole journal and a missing early event would change the result.
+    pub fn all_events(&self, run_id: &str) -> AppResult<Vec<RunEvent>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT id, run_id, node_id, kind, payload, created_ms FROM run_events
+             WHERE run_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map(params![run_id], |row| {
+            let payload: String = row.get(4)?;
+            Ok(RunEvent {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                node_id: row.get(2)?,
+                kind: row.get(3)?,
+                payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                created_ms: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn record_pty_session(
@@ -421,6 +476,22 @@ pub struct UnfinishedSession {
     pub id: String,
     pub pid: Option<u32>,
     pub started: Option<String>,
+}
+
+const RUN_COLUMNS: &str =
+    "SELECT id, repo_path, root_node_id, goal, status, started_ms, ended_ms, resumed_from FROM runs";
+
+fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord {
+        id: row.get(0)?,
+        repo_path: row.get(1)?,
+        root_node_id: row.get(2)?,
+        goal: row.get(3)?,
+        status: row.get(4)?,
+        started_ms: row.get(5)?,
+        ended_ms: row.get(6)?,
+        resumed_from: row.get(7)?,
+    })
 }
 
 fn distinct_strings(conn: &Connection, sql: &str, run_id: &str) -> AppResult<Vec<String>> {
@@ -631,5 +702,80 @@ mod tests {
         assert_eq!(events[0].kind, "status");
         assert_eq!(events[1].payload["approved"], true);
         db.finish_run("r1", "stopped", 4).unwrap();
+    }
+    #[test]
+    fn a_database_from_before_resuming_gains_the_link_and_keeps_its_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (
+                id TEXT PRIMARY KEY, repo_path TEXT NOT NULL, root_node_id TEXT NOT NULL, goal TEXT NOT NULL,
+                status TEXT NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER
+            );
+            INSERT INTO runs VALUES ('old', '/repo', 'ceo', 'goal', 'interrupted', 5, 9);",
+        )
+        .unwrap();
+
+        let db = StateDb::init(conn).unwrap();
+
+        let old = db.run("old").unwrap().expect("the run survives the migration");
+        assert_eq!((old.status.as_str(), old.resumed_from.as_deref()), ("interrupted", None));
+        assert!(db.insert_resumed_run("new", "old", "/repo", "ceo", "goal", 20).unwrap());
+        assert_eq!(db.run("new").unwrap().unwrap().resumed_from.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_run_is_found_by_id_with_its_link_to_the_run_it_continues() {
+        let db = StateDb::open_in_memory().unwrap();
+        assert!(db.run("missing").unwrap().is_none());
+        db.insert_run("first", "/repo", "ceo", "ship it", 10).unwrap();
+        db.close_interrupted_runs(15).unwrap();
+        assert!(db.insert_resumed_run("second", "first", "/repo", "ceo", "ship it", 20).unwrap());
+
+        let first = db.run("first").unwrap().unwrap();
+        assert_eq!((first.status.as_str(), first.ended_ms, first.resumed_from), ("interrupted", Some(15), None));
+        let second = db.run("second").unwrap().unwrap();
+        assert_eq!((second.status.as_str(), second.goal.as_str()), ("running", "ship it"));
+        assert_eq!(second.resumed_from.as_deref(), Some("first"));
+        let history = db.list_runs("/repo", 10).unwrap();
+        assert_eq!(history.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(), ["second", "first"]);
+    }
+
+    #[test]
+    fn a_run_can_be_resumed_once_unless_the_resume_failed_to_start() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.insert_run("first", "/repo", "ceo", "goal", 10).unwrap();
+        db.close_interrupted_runs(15).unwrap();
+
+        assert!(db.insert_resumed_run("second", "first", "/repo", "ceo", "goal", 20).unwrap());
+        assert!(
+            !db.insert_resumed_run("third", "first", "/repo", "ceo", "goal", 21).unwrap(),
+            "a run that is already continued cannot be continued twice"
+        );
+        assert!(db.run("third").unwrap().is_none(), "the refused resume leaves no row behind");
+
+        // A resume that never got going does not use up the run's one resume.
+        db.finish_run("second", "failed", 22).unwrap();
+        assert!(db.insert_resumed_run("fourth", "first", "/repo", "ceo", "goal", 23).unwrap());
+        // Resuming the continuation is a different run's resume, so it is allowed.
+        assert!(db.insert_resumed_run("fifth", "fourth", "/repo", "ceo", "goal", 24).unwrap());
+    }
+
+    #[test]
+    fn the_whole_journal_comes_back_in_order_however_long_it_is() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.insert_run("r1", "/repo", "ceo", "goal", 1).unwrap();
+        db.insert_run("r2", "/repo", "ceo", "goal", 1).unwrap();
+        for index in 0..30 {
+            db.insert_event("r1", None, "task", &json!({ "n": index }), 100 + index).unwrap();
+            db.insert_event("r2", None, "task", &json!({ "other": index }), 100 + index).unwrap();
+        }
+        let capped = db.list_events("r1", 10).unwrap();
+        assert_eq!(capped.len(), 10, "the display list is limited");
+        let all = db.all_events("r1").unwrap();
+        assert_eq!(all.len(), 30, "the rebuild needs every event");
+        assert_eq!(all.first().unwrap().payload["n"], 0);
+        assert_eq!(all.last().unwrap().payload["n"], 29);
+        assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert!(all.iter().all(|event| event.run_id == "r1"));
     }
 }

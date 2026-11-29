@@ -12,6 +12,7 @@ const run: RunRecord = {
   status: "finished",
   startedMs: 1,
   endedMs: 2,
+  resumedFrom: null,
 };
 
 describe("ChangesPanel", () => {

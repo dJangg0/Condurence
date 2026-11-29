@@ -7,9 +7,10 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -51,6 +52,10 @@ pub struct PtySession {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     ring: Mutex<RingBuffer>,
     exit: watch::Sender<Option<i32>>,
+    /// When the session started, and how long after that its terminal last produced output. Zero
+    /// until it first does. The watchdog reads these to tell a quiet agent from a working one.
+    started: Instant,
+    last_output_ms: AtomicU64,
 }
 
 impl PtySession {
@@ -104,6 +109,19 @@ impl PtySession {
 
     pub fn is_running(&self) -> bool {
         self.exit_code().is_none()
+    }
+
+    /// How long the terminal has been quiet: the time since its last output, or since the session
+    /// started when it has not printed anything yet.
+    pub fn idle_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_output_ms.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+
+    /// Notes that the terminal just produced output.
+    fn note_output(&self) {
+        let elapsed = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.last_output_ms.store(elapsed, Ordering::Relaxed);
     }
 }
 
@@ -188,6 +206,8 @@ impl PtyManager {
             master: Mutex::new(Some(pair.master)),
             ring: Mutex::new(RingBuffer::new(RING_CAPACITY)),
             exit: exit_tx,
+            started: Instant::now(),
+            last_output_ms: AtomicU64::new(0),
         });
         self.registry.sessions.insert(spec.session_id, session.clone());
 
@@ -247,6 +267,7 @@ fn spawn_reader(events: Arc<dyn EventSink>, session: Arc<PtySession>, mut reader
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
+                    session.note_output();
                     lock(&session.ring).push(&buffer[..n]);
                     carry.extend_from_slice(&buffer[..n]);
                     loop {

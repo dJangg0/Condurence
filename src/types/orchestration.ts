@@ -34,6 +34,12 @@ export type RoutingEdgeData = {
   relationType: RelationType;
   maxRetries: number;
   requiresApproval: boolean;
+  /**
+   * Seconds the delegated agent may print nothing before the runtime stops it and counts the attempt as
+   * failed. An agent waiting on a delegate of its own is not silent. Absent or 0 means the default
+   * (`DEFAULT_SILENCE_TIMEOUT_SEC`). Mirrors `silence_timeout_secs` in `src-tauri/src/graph/mod.rs`.
+   */
+  silenceTimeoutSec?: number;
 };
 
 export type GraphNode = {
@@ -118,7 +124,8 @@ export type RunEvent = {
   createdMs: number;
 };
 
-export type RunStatus = "running" | "finished" | "stopped" | "interrupted";
+/** `failed` is a run whose root could not be started. */
+export type RunStatus = "running" | "finished" | "stopped" | "interrupted" | "failed";
 
 /** Per-repository Git settings, as on Conductor's Git page. Mirrors `RepoGitSettings` in `src-tauri/src/settings/mod.rs`. */
 export type RepoGitSettings = {
@@ -140,6 +147,8 @@ export type RunRecord = {
   status: RunStatus;
   startedMs: number;
   endedMs: number | null;
+  /** The run this one continues, when it was started by resuming an interrupted or stopped run. */
+  resumedFrom: string | null;
 };
 
 /** One rate-limit window of a subscription plan. Mirrors `PlanWindow` in `src-tauri/src/usage/mod.rs`. */

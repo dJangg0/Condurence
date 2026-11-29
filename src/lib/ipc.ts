@@ -96,6 +96,8 @@ export const ipc = {
   startOrchestrationRun: (repoPath: string, rootNodeId: string, userGoal: string) =>
     invoke<string>("start_orchestration_run", { repoPath, rootNodeId, userGoal }),
   stopOrchestrationRun: (runId: string) => invoke<void>("stop_orchestration_run", { runId }),
+  /** Continues an interrupted or stopped run as a new run, and returns the new run's id. */
+  resumeOrchestrationRun: (runId: string) => invoke<string>("resume_orchestration_run", { runId }),
   resolveApprovalGate: (runId: string, edgeId: string, approved: boolean) =>
     invoke<void>("resolve_approval_gate", { runId, edgeId, approved }),
   listRunEvents: (runId: string, limit?: number) => invoke<RunEvent[]>("list_run_events", { runId, limit: limit ?? null }),

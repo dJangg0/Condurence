@@ -23,7 +23,7 @@ export type LedgerAttempt = {
   attempt: number | null;
   maxRetries: number;
   remaining: number | null;
-  /** Why the latest call was refused, when it was. */
+  /** Why the latest call was refused or turned down by the operator, when it was. */
   reason: string | null;
   signature: string | null;
   /** The latest merge into the integration branch for this task: merged, conflict, error, and so on. */
@@ -89,7 +89,7 @@ export function applyLedgerEvent(
         attempt: count(payload.attempt) ?? previous?.attempt ?? null,
         maxRetries: count(payload.maxRetries) ?? previous?.maxRetries ?? 0,
         remaining: count(payload.remaining) ?? previous?.remaining ?? null,
-        reason: state === "refused" ? text(payload.reason) : null,
+        reason: text(payload.reason),
         signature: text(payload.signature) ?? (state === "running" ? null : previous?.signature ?? null),
         merge: previous?.merge ?? null,
       };

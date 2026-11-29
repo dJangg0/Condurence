@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use condurence_lib::git::locks::RepoLocks;
-use condurence_lib::graph::{default_graph, AccessLevel, OrchestrationGraph, RelationType, WorktreeMode};
+use condurence_lib::graph::{default_graph, AccessLevel, AgentProvider, OrchestrationGraph, RelationType, WorktreeMode};
 use condurence_lib::mcp::{router::Router, server};
 use condurence_lib::pty::PtyManager;
 use condurence_lib::runtime::{events::EventSink, state_db::StateDb};
@@ -26,6 +26,11 @@ const EDGE_ID: &str = "e-ceo-senior-dev";
 /// Stand-in for `claude`. With `-p` it is a delegated child: it edits the worktree, then
 /// calls `report_task_result`. Otherwise it is the root orchestrator: it delegates
 /// `DELEGATE=<n>` times (default 1), records every tool result, and exits.
+///
+/// What it does is chosen by markers in the goal or the task, such as `SLOW`, `NAP`, `VERIFY` and
+/// `ECHO_PROMPT`. Two traps when adding one: markers are matched as substrings, so a marker must not
+/// contain another (`VERIFYHANG` would have been `VERIFYSLOW` and slept like `SLOW`), and the script
+/// must not contain a double quote followed by `#`, which would end this raw string.
 const FAKE_PROVIDER: &str = r#"#!/usr/bin/env python3
 import json, re, subprocess, sys, time
 
@@ -58,17 +63,28 @@ def call(name, arguments):
     return reply.get("result", reply.get("error"))
 
 if headless:
+    text = argv[argv.index("-p") + 1]
     # A task that mentions SLOW never finishes on its own, so a test can abandon it mid-flight.
-    if "SLOW" in argv[argv.index("-p") + 1]:
+    if "SLOW" in text:
         time.sleep(120)
-    if "NAP" in argv[argv.index("-p") + 1]:
+    if "NAP" in text:
         time.sleep(3)
-    # WRITE=<text> makes the child append <text> instead, so parallel children can conflict.
-    write = re.search(r"WRITE=(\S+)", argv[argv.index("-p") + 1])
-    line = write.group(1) if write else "greeting: hello, world"
-    with open("README.md", "a") as handle:
-        handle.write("\n" + line + "\n")
-    call("report_task_result", {"status": "completed", "summary": "Added greeting line to README.md"})
+    # VERIFY makes the child hand its work to the debugger and wait for the answer, so it sits silent
+    # behind a delegate of its own, as a real agent does while its verifier runs.
+    # VERIFYHANG makes that verifier hang instead, so a test can take the developer away while it waits.
+    if "VERIFY" in text:
+        wait = "SLOW" if "VERIFYHANG" in text else "NAP"
+        call("verify_with_debugger", {"changes_summary": wait + " NOWRITE check the greeting"})
+    # NOWRITE leaves the worktree alone, as a read-only agent must.
+    if "NOWRITE" not in text:
+        # WRITE=<text> makes the child append <text> instead, so parallel children can conflict.
+        write = re.search(r"WRITE=(\S+)", text)
+        line = write.group(1) if write else "greeting: hello, world"
+        with open("README.md", "a") as handle:
+            handle.write("\n" + line + "\n")
+    # ECHO_PROMPT makes the child report the prompt it was given, so a test can read what a retry was told.
+    summary = "PROMPT<<" + text + ">>" if "ECHO_PROMPT" in text else "Added greeting line to README.md"
+    call("report_task_result", {"status": "completed", "summary": summary})
     print(json.dumps({"type": "result", "subtype": "success", "result": "Added greeting line to README.md"}))
     sys.exit(0)
 
@@ -76,6 +92,23 @@ prompt = argv[0]
 match = re.search(r"DELEGATE=(\d+)", prompt)
 count = int(match.group(1)) if match else 1
 tools = rpc("tools/list")["result"]["tools"]
+if "Resuming an interrupted run" in prompt:
+    # A resumed root: it records what it was told, then tries the finished task again and the next one.
+    again = call("delegate_to_senior-dev", {"task": "Add a greeting line to README.md", "acceptance_criteria": "README contains greeting", "task_id": "a"})
+    upnext = call("delegate_to_senior-dev", {"task": "Greet again WRITE=second-line", "acceptance_criteria": "README contains greeting", "task_id": "b"})
+    with open("resumed-log.json", "w") as handle:
+        json.dump({"prompt": prompt, "results": [again, upnext]}, handle)
+    sys.exit(0)
+if "PLAN_STOP" in prompt:
+    # Plans a and b, finishes a, then starts b with an agent that never ends, so the run can be stopped under it.
+    call("plan_tasks", {"tasks": [
+        {"id": "a", "title": "Add a greeting"},
+        {"id": "b", "title": "Greet again", "depends_on": ["a"]}]})
+    first = call("delegate_to_senior-dev", {"task": "Add a greeting line to README.md", "acceptance_criteria": "README contains greeting", "task_id": "a"})
+    with open("phase-one.json", "w") as handle:
+        json.dump({"results": [first]}, handle)
+    call("delegate_to_senior-dev", {"task": "Greet again SLOW", "acceptance_criteria": "README contains greeting", "task_id": "b"})
+    sys.exit(0)
 if "PLAN" in prompt:
     planned = call("plan_tasks", {"tasks": [
         {"id": "a", "title": "Add a greeting"},
@@ -121,7 +154,16 @@ for index in range(count):
     task = "Add a greeting line to README.md" if index == 0 else "again"
     if "SLOW" in prompt:
         task += " SLOW"
+    if "VERIFY" in prompt:
+        task += " VERIFY"
+    if "VERIFYHANG" in prompt:
+        task += " VERIFYHANG"
+    if "ECHO_PROMPT" in prompt:
+        task += " ECHO_PROMPT"
     arguments = {"task": task, "acceptance_criteria": "README contains greeting"}
+    # NOTASK leaves the task out of the first call, which the router must refuse without charging it.
+    if "NOTASK" in prompt and index == 0:
+        del arguments["task"]
     if task_id:
         arguments["task_id"] = task_id.group(1)
     results.append(call("delegate_to_senior-dev", arguments))
@@ -797,6 +839,482 @@ async fn a_second_writer_in_a_shared_worktree_is_refused() {
     assert_eq!(ran.len(), 1, "exactly one writer runs: {results:?}");
     assert!(refused[0].2.contains("busy"), "{}", refused[0].2);
     assert_eq!(ran[0].1["status"], "completed");
+}
+
+/// Writes the stand-in CLI into `dir` as an executable named `claude` and returns its path.
+fn install_fake_provider(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let provider = dir.join("claude");
+    std::fs::write(&provider, FAKE_PROVIDER).unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    provider
+}
+
+/// The orchestrator delegates to `senior-dev` (isolated), who hands its work to the `debugger` (shared,
+/// read-only) over a verification edge. The developer's edge gets `silence_secs` as its silence limit.
+fn verifying_graph(silence_secs: u32) -> OrchestrationGraph {
+    let mut graph = default_graph();
+    graph.edges.retain(|edge| edge.id == EDGE_ID || edge.id == "e-senior-dev-debugger");
+    for node in graph.nodes.iter_mut().filter(|node| node.id == "debugger") {
+        // The stand-in answers to `claude`, so the verifier must be a Claude node.
+        node.data.provider = AgentProvider::Claude;
+        node.data.model = String::new();
+    }
+    for edge in graph.edges.iter_mut().filter(|edge| edge.id == EDGE_ID) {
+        edge.data.silence_timeout_secs = silence_secs;
+    }
+    graph
+}
+
+/// An agent that prints nothing for its edge's silence limit is hung. The watchdog stops it and the
+/// attempt fails with one fixed signature, so the second silent attempt stalls the task. A hang costs
+/// two attempts and is then handed back to the orchestrator, instead of blocking it forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_agent_is_stopped_and_a_repeat_stalls_the_task() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "silent");
+    let mut graph = two_node_graph(5, false);
+    graph.edges[0].data.silence_timeout_secs = 2;
+    // SLOW makes the stand-in sleep for two minutes without printing or reporting.
+    let started = Instant::now();
+    let (run_id, results) =
+        delegate_through(&harness, &repo, graph, "DELEGATE=3 TASK_ID=hang SLOW add a greeting").await;
+    assert!(started.elapsed() < Duration::from_secs(60), "the hung agents were not stopped promptly");
+    assert_eq!(results.len(), 3, "{results:?}");
+
+    let (error, first, text) = &results[0];
+    assert!(!error, "{text}");
+    assert_eq!(first["status"], "failed", "a silent agent is a failed attempt: {text}");
+    assert_eq!(first["taskState"], "open", "one hang does not stall the task: {text}");
+    assert_eq!(first["remaining"], 4);
+    let summary = first["summary"].as_str().unwrap();
+    assert!(summary.contains("printed nothing for"), "the caller must be told why: {summary}");
+    assert!(summary.contains("not waiting on another agent"), "{summary}");
+
+    let (error, second, text) = &results[1];
+    assert!(!error, "{text}");
+    assert_eq!(second["attempt"], 2);
+    assert_eq!(second["taskState"], "stalled", "the same hang twice must stall the task: {text}");
+    let (error, _, text) = &results[2];
+    assert!(*error && text.contains("stalled"), "a stalled task is refused: {text}");
+
+    let events = db.list_events(&run_id, 1000).unwrap();
+    let stops: Vec<_> = events.iter().filter(|e| e.kind == "watchdog").collect();
+    assert_eq!(stops.len(), 2, "each hung attempt is journaled: {stops:?}");
+    for stop in &stops {
+        assert_eq!(stop.node_id.as_deref(), Some("senior-dev"));
+        assert_eq!(stop.payload["action"], "stopped");
+        assert_eq!(stop.payload["limitSecs"], 2);
+        assert!(stop.payload["quietSecs"].as_u64().unwrap() >= 2, "{}", stop.payload);
+    }
+    let handoffs: Vec<_> = events.iter().filter(|e| e.kind == "handoff").collect();
+    assert_eq!(handoffs.len(), 2, "only the two attempts that ran are handoffs");
+    assert!(handoffs.iter().all(|e| e.payload["status"] == "failed"));
+    let signatures: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "task" && e.payload["state"] != "running" && e.payload["state"] != "refused")
+        .map(|e| e.payload["signature"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(signatures, ["report:watchdog: no output", "report:watchdog: no output"]);
+
+    // The hung process is really gone, and its card shows the failure.
+    let session = harness.sink.session_of(&run_id, "senior-dev").expect("the child announced its session");
+    assert!(!harness.pty.get(&session).unwrap().is_running(), "the hung agent is still running");
+    assert_eq!(harness.sink.last_status(&run_id, "senior-dev").as_deref(), Some("error"));
+}
+
+/// A developer that is waiting on its verifier prints nothing either, but it is working. Its limit is
+/// 2 seconds and its verifier takes 3, so a watchdog that only watched the terminal would stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_waiting_on_its_verifier_is_not_stopped_as_silent() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "verifier-wait");
+    let (run_id, results) =
+        delegate_through(&harness, &repo, verifying_graph(2), "DELEGATE=1 VERIFY add a greeting").await;
+    let (error, parsed, text) = &results[0];
+    assert!(!error, "{text}");
+    assert_eq!(parsed["status"], "completed", "an agent waiting on its verifier is working, not hung: {text}");
+
+    let events = db.list_events(&run_id, 1000).unwrap();
+    assert!(
+        !events.iter().any(|e| e.kind == "watchdog"),
+        "the watchdog stopped an agent that was waiting on a delegate"
+    );
+    // The verifier really ran, and for longer than the developer's limit, so the developer really sat silent.
+    let verified = events.iter().find(|e| e.kind == "handoff" && e.payload["to"] == "debugger").expect("the verifier ran");
+    assert_eq!(verified.payload["status"], "completed", "{}", verified.payload);
+    let verifier_times: Vec<i64> = events
+        .iter()
+        .filter(|e| e.kind == "status" && e.node_id.as_deref() == Some("debugger"))
+        .filter(|e| matches!(e.payload["status"].as_str(), Some("running") | Some("idle")))
+        .map(|e| e.created_ms)
+        .collect();
+    assert!(verifier_times.len() >= 2, "{verifier_times:?}");
+    assert!(
+        verifier_times[verifier_times.len() - 1] - verifier_times[0] >= 2500,
+        "the verifier finished too fast for this test to mean anything: {verifier_times:?}"
+    );
+}
+
+/// Breaks worktree provisioning for `repo`: `.worktrees` becomes a file, so no agent can be given a
+/// worktree and every launch fails before an agent starts.
+fn break_worktree_provisioning(repo: &Path) {
+    std::fs::write(repo.join(".worktrees"), "not a directory").unwrap();
+}
+
+/// A launch that fails ends as a failed attempt, like an agent that failed: the caller gets a result it
+/// can read instead of an opaque error, the same launch problem twice stalls the task, and a planned
+/// task goes back to open instead of staying on running with nobody on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_that_fails_is_settled_like_a_failed_attempt() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "launch-fails");
+    break_worktree_provisioning(&repo);
+    let (run_id, results) =
+        delegate_through(&harness, &repo, two_node_graph(5, false), "DELEGATE=3 TASK_ID=setup add a greeting").await;
+    assert_eq!(results.len(), 3, "{results:?}");
+
+    let (error, first, text) = &results[0];
+    assert!(!error, "a failed launch is a failed attempt, not a tool error: {text}");
+    assert_eq!(first["status"], "failed");
+    assert_eq!(first["taskState"], "open");
+    assert_eq!(first["attempt"], 1);
+    assert_eq!(first["remaining"], 4);
+    assert!(first["summary"].as_str().unwrap().contains("could not be started"), "{text}");
+    assert!(first["sessionId"].is_null() && first["worktree"].is_null(), "nothing ran, so there is no session: {text}");
+
+    let (error, second, text) = &results[1];
+    assert!(!error, "{text}");
+    assert_eq!(second["taskState"], "stalled", "the same launch problem twice stalls the task: {text}");
+    let (error, _, text) = &results[2];
+    assert!(*error && text.contains("stalled"), "{text}");
+
+    let events = db.list_events(&run_id, 1000).unwrap();
+    let states: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "task" && e.payload["taskId"] == "setup")
+        .map(|e| e.payload["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["running", "open", "running", "stalled", "refused"], "no attempt is left on running");
+    let signature = events
+        .iter()
+        .find(|e| e.kind == "task" && e.payload["state"] == "open")
+        .and_then(|e| e.payload["signature"].as_str().map(str::to_string))
+        .expect("the failed launch is signed");
+    assert!(signature.starts_with("report:launch failed:"), "{signature}");
+    let handoffs: Vec<_> = events.iter().filter(|e| e.kind == "handoff").collect();
+    assert_eq!(handoffs.len(), 2, "each failed launch is a journaled handoff");
+    assert!(handoffs.iter().all(|e| e.payload["status"] == "failed" && e.payload["exitCode"].is_null()));
+    assert_eq!(harness.sink.last_status(&run_id, "senior-dev").as_deref(), Some("error"));
+
+    // A planned task whose launch failed is open again, not running.
+    let repo = make_repo(tmp.path(), "launch-fails-planned");
+    break_worktree_provisioning(&repo);
+    let (run_id, _) = delegate_through(&harness, &repo, two_node_graph(3, false), "PLAN add a greeting").await;
+    let events = db.list_events(&run_id, 1000).unwrap();
+    let a_states: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "task" && e.payload["taskId"] == "a" && e.payload["state"] != "refused")
+        .map(|e| e.payload["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(a_states, ["running", "open"], "task a must not stay on running after its launch failed");
+}
+
+/// A call the router refuses for being malformed never ran, so it must not cost the task an attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_call_is_refused_without_charging_an_attempt() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "malformed");
+    // The budget is one attempt. If the malformed call were charged, the proper one would be refused.
+    let (run_id, results) =
+        delegate_through(&harness, &repo, two_node_graph(1, false), "DELEGATE=2 NOTASK TASK_ID=login add a greeting").await;
+    let (error, _, text) = &results[0];
+    assert!(*error && text.contains("'task' is required"), "{text}");
+    let (error, second, text) = &results[1];
+    assert!(!error, "the one attempt in the budget must still be there: {text}");
+    assert_eq!(second["attempt"], 1);
+    assert_eq!(second["status"], "completed");
+
+    let events = db.list_events(&run_id, 1000).unwrap();
+    let running = events.iter().filter(|e| e.kind == "task" && e.payload["state"] == "running").count();
+    assert_eq!(running, 1, "only the proper call started an attempt");
+}
+
+/// A handoff the operator rejects never ran. Its task goes back to open in the journal, so the plan and
+/// the ledger do not show it running, and the reason is on record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_handoff_returns_its_task_to_open() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let rejected = run_scenario(&harness, tmp.path(), "rejected-task", "DELEGATE=1 TASK_ID=login add a greeting", 3, true, Some(false), None).await;
+    let (error, _, text) = tool_result(&rejected.log["results"][0]);
+    assert!(error && text.contains("rejected"), "{text}");
+
+    let events = db.list_events(&rejected.run_id, 1000).unwrap();
+    let task_events: Vec<_> = events.iter().filter(|e| e.kind == "task").collect();
+    let states: Vec<&str> = task_events.iter().map(|e| e.payload["state"].as_str().unwrap()).collect();
+    assert_eq!(states, ["running", "open"], "the rejected task must not be left running");
+    assert_eq!(task_events[1].payload["status"], "rejected");
+    assert_eq!(task_events[1].payload["reason"], "the operator rejected this handoff");
+    assert_eq!(task_events[1].payload["attempt"], 1, "the attempt stays charged");
+    assert!(!events.iter().any(|e| e.kind == "handoff"), "nothing ran, so there is no handoff");
+}
+
+/// A retry is told what the attempt before it ran into. The first attempt gets the task as asked. The
+/// second gets the same task and the failing gate's own words, so it does not walk into the same wall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_is_told_what_the_previous_attempt_ran_into() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let failing = r#"{"gates":[{"id":"check","command":"echo 'expected a farewell'; exit 1"}]}"#;
+    let retried = run_scenario(
+        &harness,
+        tmp.path(),
+        "retry-evidence",
+        "DELEGATE=2 TASK_ID=login ECHO_PROMPT add a greeting",
+        5,
+        false,
+        None,
+        Some(failing),
+    )
+    .await;
+    let results: Vec<(bool, Value, String)> = retried.log["results"].as_array().unwrap().iter().map(tool_result).collect();
+    assert_eq!(results.len(), 2, "{:?}", retried.log);
+    let first = results[0].1["summary"].as_str().unwrap();
+    let second = results[1].1["summary"].as_str().unwrap();
+
+    // Each child reported the prompt it was given, ahead of the gate's verdict.
+    assert!(first.contains("PROMPT<<## Delegated task"), "{first}");
+    assert!(!first.contains("previous attempt"), "the first attempt has no history to be told: {first}");
+
+    assert!(second.contains("## The previous attempt on this task failed"), "the retry was not told: {second}");
+    assert!(second.contains("This is attempt 2 of 5"), "{second}");
+    assert!(second.contains("> Attempt 1 failed: Gate 'check' failed"), "{second}");
+    assert!(second.contains("> expected a farewell"), "the gate's own output must reach the retry: {second}");
+    assert!(second.contains("Add a greeting line to README.md") || second.contains("again"), "the task itself is still there: {second}");
+
+    // What a retry was told is part of its journaled handoff, so the run can be read back afterwards.
+    let events = db.list_events(&retried.run_id, 1000).unwrap();
+    let handoffs: Vec<_> = events.iter().filter(|e| e.kind == "handoff").collect();
+    assert_eq!(handoffs.len(), 2);
+    assert!(!handoffs[0].payload["prompt"].as_str().unwrap().contains("previous attempt"));
+    assert!(handoffs[1].payload["prompt"].as_str().unwrap().contains("expected a farewell"));
+}
+
+/// A run that was stopped can be continued. Task `a` was accepted and task `b` was running when the run
+/// was stopped. The new run starts with the same plan, so `a` cannot be done again. `b`'s cut-off attempt
+/// is given back, so `b` starts at attempt 1. The new root is told what was done, and its isolated agents
+/// start from the work `a` landed on the earlier run's integration branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_run_resumes_with_its_plan_its_budgets_and_its_accepted_work() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "resume");
+    let first_run = harness
+        .router
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "PLAN_STOP add a greeting".into())
+        .await
+        .expect("run should start");
+
+    // Task a is accepted, and b's agent is running when the run is stopped.
+    let phase_one = repo.join("phase-one.json");
+    assert!(wait_for(Duration::from_secs(60), || phase_one.exists()).await, "task a never finished");
+    let (db_check, run) = (db.clone(), first_run.clone());
+    let b_running = wait_for(Duration::from_secs(30), move || {
+        db_check
+            .all_events(&run)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "task" && e.payload["taskId"] == "b" && e.payload["state"] == "running")
+    })
+    .await;
+    assert!(b_running, "task b should be running when the run is stopped");
+    harness.router.stop_run(&first_run).await.expect("stop should succeed");
+    assert_eq!(db.run(&first_run).unwrap().unwrap().status, "stopped");
+
+    // Resume it.
+    let second_run = harness
+        .router
+        .resume_run(&first_run, repo.clone(), two_node_graph(3, false))
+        .await
+        .expect("a stopped run can be resumed");
+    assert_ne!(second_run, first_run, "a resume is a new run");
+    let record = db.run(&second_run).unwrap().unwrap();
+    assert_eq!(record.resumed_from.as_deref(), Some(first_run.as_str()));
+    assert_eq!(record.goal, "PLAN_STOP add a greeting", "it works on the same goal");
+    assert_eq!(db.run(&first_run).unwrap().unwrap().status, "stopped", "the earlier run's record is not rewritten");
+
+    // A run can be continued once, and one that is running cannot be continued at all.
+    let again = harness.router.resume_run(&first_run, repo.clone(), two_node_graph(3, false)).await;
+    assert!(again.unwrap_err().to_string().contains("already been resumed"));
+    let live = harness.router.resume_run(&second_run, repo.clone(), two_node_graph(3, false)).await;
+    assert!(live.unwrap_err().to_string().contains("interrupted or stopped"));
+
+    let resumed_log = repo.join("resumed-log.json");
+    assert!(wait_for(Duration::from_secs(60), || resumed_log.exists()).await, "the resumed root never finished");
+    let log: Value = serde_json::from_str(&std::fs::read_to_string(&resumed_log).unwrap()).unwrap();
+
+    // The root was told the goal, the plan with each task's state, and that b was cut off.
+    let prompt = log["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("# Goal\nPLAN_STOP add a greeting"), "{prompt}");
+    assert!(prompt.contains("- a [accepted] Add a greeting · 1 of 3 attempts used"), "{prompt}");
+    assert!(prompt.contains("- b [pending] Greet again (after a)\n"), "b's cut-off attempt leaves no count: {prompt}");
+    assert!(prompt.contains("- b: an agent was working on it."), "{prompt}");
+
+    // The accepted task cannot be done again, and b starts over at attempt 1 with its whole budget.
+    let results: Vec<(bool, Value, String)> = log["results"].as_array().unwrap().iter().map(tool_result).collect();
+    let (error, _, text) = &results[0];
+    assert!(*error && text.contains("already accepted"), "a was accepted before the stop: {text}");
+    let (error, b, text) = &results[1];
+    assert!(!error, "b may run now that a is accepted: {text}");
+    assert_eq!((b["attempt"].as_u64(), b["remaining"].as_u64()), (Some(1), Some(2)), "{text}");
+    assert_eq!(b["status"], "completed");
+    assert_eq!(b["taskState"], "accepted");
+    assert_eq!(b["merge"]["state"], "merged", "{text}");
+
+    // b started from a's work: the new integration branch holds both pieces.
+    let into = b["merge"]["into"].as_str().unwrap();
+    assert_eq!(into, format!("oc/{}/integration", &second_run[..8]));
+    let readme = git_show(&repo, &format!("{into}:README.md"));
+    assert!(readme.contains("greeting: hello, world"), "a's accepted work must be carried over: {readme}");
+    assert!(readme.contains("second-line"), "{readme}");
+
+    // The new run's journal opens with where it picked up, in the shapes the ledger reads.
+    let events = db.all_events(&second_run).unwrap();
+    let kinds: Vec<&str> = events.iter().take(3).map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["resume", "plan", "task"], "{:?}", events.iter().take(5).map(|e| &e.kind).collect::<Vec<_>>());
+    assert_eq!(events[0].payload["from"], first_run.as_str());
+    assert_eq!(events[0].payload["cutOff"], json!(["b"]));
+    assert_eq!(events[1].payload["tasks"][0]["state"], "accepted");
+    assert_eq!(events[2].payload["restored"], true);
+    assert_eq!(events[2].payload["state"], "accepted");
+    assert_eq!(events[2].payload["attempt"], 1);
+}
+
+/// A run that is not over, never existed, or whose accepted work is gone cannot be resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_run_that_can_carry_its_work_forward_is_resumed() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+    let repo = make_repo(tmp.path(), "resume-refused");
+
+    let missing = harness.router.resume_run("no-such-run", repo.clone(), two_node_graph(3, false)).await;
+    assert!(missing.unwrap_err().to_string().contains("does not exist"));
+
+    // A run that finished on its own is over for good.
+    let finished = run_scenario(&harness, tmp.path(), "resume-finished", "DELEGATE=1 add a greeting", 3, false, None, None).await;
+    let refused = harness.router.resume_run(&finished.run_id, finished.repo.clone(), two_node_graph(3, false)).await;
+    assert!(refused.unwrap_err().to_string().contains("interrupted or stopped"));
+
+    // A run of another repository cannot be continued from this one.
+    db.insert_run("elsewhere", "/some/other/repo", "ceo", "goal", 1).unwrap();
+    db.close_interrupted_runs(2).unwrap();
+    let other = harness.router.resume_run("elsewhere", repo.clone(), two_node_graph(3, false)).await;
+    assert!(other.unwrap_err().to_string().contains("another repository"));
+
+    // Work that was merged onto a branch that is now gone cannot be carried over, and saying so beats
+    // starting a run that quietly lost it.
+    db.insert_run("lost-work", &repo.to_string_lossy(), "ceo", "goal", 3).unwrap();
+    db.insert_event("lost-work", Some("senior-dev"), "merge", &json!({ "task": "a", "state": "merged", "branch": "x", "into": "oc/lost-wor/integration" }), 4).unwrap();
+    db.close_interrupted_runs(5).unwrap();
+    let lost = harness.router.resume_run("lost-work", repo.clone(), two_node_graph(3, false)).await;
+    let message = lost.unwrap_err().to_string();
+    assert!(message.contains("no longer exists") && message.contains("oc/lost-wor/integration"), "{message}");
+    assert!(
+        db.list_runs(&repo.to_string_lossy(), 50).unwrap().iter().all(|run| run.resumed_from.is_none()),
+        "a refused resume must not leave a run behind"
+    );
+}
+
+/// A developer that dies while its verifier is running leaves nobody to read the verifier's result. The
+/// verifier is stopped, and its attempt is given back: the journal shows its task open again, not running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_whose_caller_went_away_is_given_back() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "caller-gone");
+    let run_id = harness
+        .router
+        .start_run(repo.clone(), verifying_graph(0), "ceo".into(), "DELEGATE=1 VERIFYHANG add a greeting".into())
+        .await
+        .expect("run should start");
+
+    let (sink, run) = (harness.sink.clone(), run_id.clone());
+    assert!(
+        wait_for(Duration::from_secs(30), move || sink.saw_status(&run, "debugger", "running")).await,
+        "the verifier should be running"
+    );
+    let developer = harness.sink.session_of(&run_id, "senior-dev").expect("the developer announced its session");
+    let verifier = harness.sink.session_of(&run_id, "debugger").expect("the verifier announced its session");
+    assert!(harness.pty.get(&verifier).unwrap().is_running());
+
+    // The developer dies under its pending verification call.
+    let pty = harness.pty.clone();
+    tokio::task::spawn_blocking(move || pty.terminate(&developer)).await.unwrap();
+
+    let pty = harness.pty.clone();
+    let stopped = wait_for(Duration::from_secs(20), move || !pty.get(&verifier).unwrap().is_running()).await;
+    assert!(stopped, "the verifier kept running after its caller died");
+    let (db_check, run) = (db.clone(), run_id.clone());
+    let given_back = wait_for(Duration::from_secs(10), move || {
+        db_check.all_events(&run).unwrap().iter().any(|e| {
+            e.kind == "task" && e.node_id.as_deref() == Some("debugger") && e.payload["state"] == "open"
+        })
+    })
+    .await;
+    assert!(given_back, "the verifier's attempt was never settled");
+
+    let events = db.all_events(&run_id).unwrap();
+    let verifier_tasks: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "task" && e.node_id.as_deref() == Some("debugger"))
+        .collect();
+    let states: Vec<&str> = verifier_tasks.iter().map(|e| e.payload["state"].as_str().unwrap()).collect();
+    assert_eq!(states, ["running", "open"], "the attempt must not be left running");
+    let open = &verifier_tasks[1].payload;
+    assert_eq!(open["status"], "cancelled");
+    assert_eq!(open["attempt"], 0, "an attempt nobody read is not charged");
+    assert_eq!(open["remaining"], 3);
+    let _ = harness.router.stop_run(&run_id).await;
 }
 
 /// One scripted scenario of the eval suite. The fake CLI does what the goal's markers say, so every

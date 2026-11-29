@@ -2,5 +2,6 @@
 
 pub mod bridge;
 pub mod compiler;
+pub mod resume;
 pub mod router;
 pub mod server;
