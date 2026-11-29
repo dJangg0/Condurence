@@ -69,10 +69,15 @@ pub fn opencode_fallback_models() -> Vec<ModelOption> {
     ]
 }
 
-/// Shown for Antigravity when `agy models` is unavailable, such as when the account is signed out.
-/// This is the CLI's default model, the only slug Google's docs state.
-pub fn gemini_fallback_models() -> Vec<ModelOption> {
-    vec![option("gemini-4-neon", "Gemini 4 Neon", Some("default"))]
+/// Fallback when `agy models` is unavailable, so the dropdown is never empty. Mirrors the
+/// Hydrogen family `agy models` lists, plus the Neon default.
+pub fn gemini_models() -> Vec<ModelOption> {
+    vec![
+        option("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", None),
+        option("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", None),
+        option("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", None),
+        option("gemini-4-neon", "Gemini 4 Neon", Some("default")),
+    ]
 }
 
 /// `agy models` prints one `id<TAB>label` line per model the signed-in account can use. Lines
@@ -159,7 +164,7 @@ pub async fn list_models(provider: AgentProvider, binary: Option<&Path>, home: &
         AgentProvider::Claude => claude_models(),
         AgentProvider::Gemini => {
             let discovered = run_cli(binary, &["models"]).await.map(|text| parse_agy_models(&text)).unwrap_or_default();
-            if discovered.is_empty() { gemini_fallback_models() } else { discovered }
+            if discovered.is_empty() { gemini_models() } else { discovered }
         }
         AgentProvider::Codex => {
             // `codex debug models` renders the same catalog the CLI itself uses, so it is current
@@ -243,6 +248,22 @@ mod tests {
         assert_eq!(ids, ["anthropic/claude-sonnet-5-5", "openai/gpt-6.2-sol"]);
     }
 
+    #[test]
+    fn agy_output_skips_the_fetching_header_and_dedupes() {
+        let text = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n";
+        let ids: Vec<String> = parse_agy_models(text).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]);
+        let labels: Vec<String> = parse_agy_models(text).into_iter().map(|m| m.label).collect();
+        assert_eq!(labels[0], "Gemini 4 Hydrogen (High)");
+    }
+
+    #[test]
+    fn gemini_fallback_lists_the_hydrogen_family() {
+        let ids: Vec<String> = gemini_models().into_iter().map(|m| m.id).collect();
+        assert!(ids.contains(&"gemini-4-hydrogen-low".to_string()), "{ids:?}");
+        assert!(ids.contains(&"gemini-4-hydrogen-high".to_string()), "{ids:?}");
+    }
+
     #[tokio::test]
     async fn missing_codex_cache_is_empty_but_opencode_falls_back() {
         let home = tempfile::tempdir().unwrap();
@@ -252,6 +273,6 @@ mod tests {
         assert_eq!(fallback.len(), 4);
         assert!(fallback.iter().all(|m| m.id.starts_with("anthropic/claude-")), "{fallback:?}");
         let gemini = list_models(AgentProvider::Gemini, None, home.path()).await;
-        assert_eq!(gemini, gemini_fallback_models());
+        assert_eq!(gemini, gemini_models());
     }
 }

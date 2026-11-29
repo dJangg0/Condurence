@@ -101,19 +101,23 @@ export function NodeInspector({
         </Field>
       </div>
 
-      <Field label="Reasoning effort" hint="Claude and Codex only. Lower is faster and cheaper. Default uses the CLI's own setting.">
+      <Field label="Reasoning effort" hint="Claude, Codex and Antigravity CLI only (Antigravity CLI supports low|medium|high|xhigh|max; other levels fall back to its default). Lower is faster and cheaper. Default uses the CLI's own setting.">
         <select
           className={FIELD}
           value={data.effort}
-          disabled={data.provider === "gemini" || data.provider === "opencode"}
+          disabled={data.provider === "opencode"}
           onChange={(e) => onChange({ effort: e.target.value })}
         >
           <option value="">Default</option>
-          {EFFORT_LEVELS.map((level) => (
-            <option key={level} value={level}>
-              {level}
-            </option>
-          ))}
+          {EFFORT_LEVELS.map((level) => {
+            const supported = data.provider !== "gemini" || (level !== "minimal" && level !== "ultra");
+            return (
+              <option key={level} value={level} disabled={!supported}>
+                {level}
+                {supported ? "" : " (unsupported by Antigravity CLI)"}
+              </option>
+            );
+          })}
         </select>
       </Field>
 
