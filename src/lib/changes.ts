@@ -105,7 +105,7 @@ export function changedPaths(committed: readonly { path: string }[] | undefined,
   return [...new Set([...(committed ?? []), ...(uncommitted ?? [])].map((file) => file.path))];
 }
 
-/** The branch a run's work on the base branch moves to: named for the run, like its agents' `oc/` branches. */
+/** The branch a run's work on the base branch moves to: named for the run. It is a branch, not a workspace, so it keeps the `oc/` prefix. */
 export function defaultBranchName(runId: string): string {
   return `oc/${runId.slice(0, 8)}/changes`;
 }

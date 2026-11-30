@@ -34,10 +34,11 @@ use super::resume::{self, Recovered};
 use crate::env::resolver;
 use crate::error::{AppError, AppResult};
 use crate::gates::{self, Gate, GateResult};
-use crate::git::{cmd, diff_engine::EMPTY_TREE, locks::RepoLocks, worktree};
+use crate::git::{cmd, diff_engine::EMPTY_TREE, locks::RepoLocks};
 use crate::graph::{AccessLevel, GraphNode, NodeStatus, OrchestrationGraph, RelationType, WorktreeMode};
 use crate::pty::{PtyManager, PtySession, SpawnSpec};
 use crate::runtime::{events::EventSink, now_ms, state_db::StateDb};
+use crate::workspaces;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// After a child reports, how long it may keep running before we terminate it.
@@ -329,9 +330,17 @@ fn task_id_arg(args: &Value) -> AppResult<Option<String>> {
 /// What landing an isolated agent's work on the integration branch did.
 #[derive(Debug, PartialEq)]
 enum MergeOutcome {
-    Merged { branch: String, commit: String },
+    /// `into` is the integration branch the work landed on.
+    Merged { branch: String, commit: String, into: String },
     NothingToMerge,
     Conflict { branch: String, files: Vec<String> },
+}
+
+/// A run's integration workspace: the folder it is checked out in, and its branch.
+#[derive(Clone, Debug)]
+struct Integration {
+    path: PathBuf,
+    branch: String,
 }
 
 /// Holds an instance's place in `RunContext::active` while it runs. The place is released when the
@@ -544,9 +553,9 @@ pub struct RunContext {
     plan: Mutex<Vec<PlannedTask>>,
     /// Delegated instances running right now, and the worktree each one works in.
     active: DashMap<String, ActiveInstance>,
-    /// The run's integration worktree, created when the first isolated agent needs it. Accepted
+    /// The run's integration workspace, created when the first isolated agent needs it. Accepted
     /// isolated work is merged here, and the next isolated agent starts from its tip.
-    integration: tokio::sync::Mutex<Option<PathBuf>>,
+    integration: tokio::sync::Mutex<Option<Integration>>,
     /// Where the integration branch starts, when a resumed run continues the work an earlier run
     /// accepted. Without it the branch starts from the repository's HEAD.
     integration_base: Option<String>,
@@ -704,10 +713,6 @@ impl RunContext {
         if let Some(task) = plan.iter_mut().find(|task| task.id == task_id) {
             task.state = state;
         }
-    }
-
-    fn short_id(&self) -> String {
-        self.run_id.chars().take(8).collect()
     }
 
     fn instance(&self, instance_id: &str) -> AppResult<Arc<Instance>> {
@@ -1216,7 +1221,7 @@ impl Router {
     ) -> AppResult<Launched> {
         let target_id = target.id.as_str();
         let instance_id = format!("{target_id}.{instance_no}");
-        let worktree = self.provision_worktree(run, parent, target, instance_no).await?;
+        let worktree = self.provision_worktree(run, parent, target).await?;
 
         let path: Vec<String> = parent
             .chain
@@ -1400,40 +1405,30 @@ impl Router {
 
     /// Shared nodes reuse the caller's worktree so edits are visible live. Isolated nodes
     /// get a child worktree branched from the caller's last commit.
-    async fn provision_worktree(
-        &self,
-        run: &RunContext,
-        parent: &Instance,
-        target: &GraphNode,
-        instance_no: u32,
-    ) -> AppResult<PathBuf> {
+    async fn provision_worktree(&self, run: &RunContext, parent: &Instance, target: &GraphNode) -> AppResult<PathBuf> {
         match target.data.worktree_mode {
             WorktreeMode::Shared => Ok(parent.worktree.clone()),
             WorktreeMode::Isolated => {
-                let short = run.short_id();
-                let folder = format!("{short}-{}-{instance_no}", target.id);
-                let branch = format!("oc/{short}/{}-{instance_no}", target.id);
                 // Start from the integration tip, so work accepted earlier in the run is visible.
                 let integration = self.integration_worktree(run).await?;
-                let head = cmd::run(&integration, &["rev-parse", "HEAD"])
+                let head = cmd::run(&integration.path, &["rev-parse", "HEAD"])
                     .await
                     .ok()
                     .map(|sha| sha.trim().to_string());
-                let info = worktree::create_worktree(&self.locks, &run.repo_root, &branch, &folder, head.as_deref()).await?;
+                let seed = Uuid::new_v4().as_u128() as u64;
+                let info = workspaces::create_champion_worktree(&self.locks, &run.repo_root, seed, head.as_deref()).await?;
                 Ok(PathBuf::from(info.path))
             }
         }
     }
 
-    /// The run's integration worktree, created on first use from the repository's HEAD.
-    async fn integration_worktree(&self, run: &RunContext) -> AppResult<PathBuf> {
+    /// The run's integration workspace, created on first use from the repository's HEAD, or from the
+    /// earlier run's tip when this run resumes one. Its branch is named after a free champion.
+    async fn integration_worktree(&self, run: &RunContext) -> AppResult<Integration> {
         let mut slot = run.integration.lock().await;
-        if let Some(path) = slot.as_ref() {
-            return Ok(path.clone());
+        if let Some(integration) = slot.as_ref() {
+            return Ok(integration.clone());
         }
-        let short = run.short_id();
-        let folder = format!("{short}-integration");
-        let branch = format!("oc/{short}/integration");
         // A resumed run continues from the work its predecessor accepted. Any other run starts from HEAD.
         let head = match run.integration_base.clone() {
             Some(base) => Some(base),
@@ -1442,23 +1437,25 @@ impl Router {
                 .ok()
                 .map(|sha| sha.trim().to_string()),
         };
-        let info = worktree::create_worktree(&self.locks, &run.repo_root, &branch, &folder, head.as_deref()).await?;
-        let path = PathBuf::from(info.path);
-        *slot = Some(path.clone());
-        Ok(path)
+        let seed = Uuid::new_v4().as_u128() as u64;
+        let info = workspaces::create_champion_worktree(&self.locks, &run.repo_root, seed, head.as_deref()).await?;
+        let branch = info.branch.ok_or_else(|| AppError::msg("the integration workspace has no branch"))?;
+        let integration = Integration { path: PathBuf::from(info.path), branch };
+        *slot = Some(integration.clone());
+        Ok(integration)
     }
 
     /// Turns a merge into the attempt's outcome: a merged attempt keeps its result, and a conflict or
     /// a failed merge makes it a failure the caller can read and retry.
     async fn land_isolated_work(&self, run: &RunContext, outcome: Outcome, worktree: &Path, label: &str) -> (Outcome, Value) {
         match self.merge_into_integration(run, worktree, label).await {
-            Ok(MergeOutcome::Merged { branch, commit }) => (
+            Ok(MergeOutcome::Merged { branch, commit, into }) => (
                 outcome,
                 json!({
                     "state": "merged",
                     "branch": branch,
                     "commit": commit,
-                    "into": format!("oc/{}/integration", run.short_id()),
+                    "into": into,
                 }),
             ),
             Ok(MergeOutcome::NothingToMerge) => (outcome, json!({ "state": "nothing-to-merge" })),
@@ -1500,7 +1497,7 @@ impl Router {
     /// committed on its branch, then merged with a merge commit, one merge at a time. A conflict is
     /// aborted, so the integration branch is never left half-merged.
     async fn merge_into_integration(&self, run: &RunContext, child: &Path, label: &str) -> AppResult<MergeOutcome> {
-        let integration = self.integration_worktree(run).await?;
+        let Integration { path: integration, branch: into } = self.integration_worktree(run).await?;
         let dirty = cmd::run(child, &["status", "--porcelain"]).await?;
         if !dirty.trim().is_empty() {
             cmd::run(child, &["add", "-A"]).await?;
@@ -1526,7 +1523,7 @@ impl Router {
         .await?;
         if merge.status.success() {
             let commit = cmd::run(&integration, &["rev-parse", "HEAD"]).await?.trim().to_string();
-            return Ok(MergeOutcome::Merged { branch, commit });
+            return Ok(MergeOutcome::Merged { branch, commit, into });
         }
         let files: Vec<String> = cmd::run(&integration, &["diff", "--name-only", "--diff-filter=U"])
             .await
@@ -1759,7 +1756,7 @@ impl Router {
             crate::error::bail!("run '{earlier_run_id}' belongs to another repository");
         }
         let recovered = resume::rebuild(&self.db.all_events(earlier_run_id)?);
-        let integration_base = self.earlier_integration_tip(&repo_root, earlier_run_id, &recovered).await?;
+        let integration_base = self.earlier_integration_tip(&repo_root, &recovered).await?;
         let resume = Resume {
             from_run: earlier_run_id.to_string(),
             recovered,
@@ -1771,9 +1768,7 @@ impl Router {
     /// The commit a resumed run's integration branch should start from, so the work the earlier run
     /// accepted is still there. Only reads git. If that work was merged but its branch is gone, there is
     /// nothing to carry it on, and resuming would quietly lose it, so that is refused.
-    async fn earlier_integration_tip(&self, repo_root: &Path, run_id: &str, recovered: &Recovered) -> AppResult<Option<String>> {
-        let short: String = run_id.chars().take(8).collect();
-        let branch = format!("oc/{short}/integration");
+    async fn earlier_integration_tip(&self, repo_root: &Path, recovered: &Recovered) -> AppResult<Option<String>> {
         let exists = |spec: String| async move {
             cmd::run(repo_root, &["rev-parse", "--verify", "-q", spec.as_str()])
                 .await
@@ -1782,6 +1777,12 @@ impl Router {
                 .filter(|sha| !sha.is_empty())
         };
         if recovered.merged_work {
+            // The branch is named in the journal, where each merge records the branch it landed on.
+            let Some(branch) = recovered.integration_branch.as_deref() else {
+                crate::error::bail!(
+                    "the earlier run's accepted work was merged, but its journal does not name the branch it went to, so the work cannot be carried over. Start a new run instead."
+                );
+            };
             return match exists(format!("refs/heads/{branch}")).await {
                 Some(tip) => Ok(Some(tip)),
                 None => crate::error::bail!(

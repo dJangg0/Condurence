@@ -65,9 +65,6 @@ pub async fn create_workspace(
     seed: u64,
 ) -> AppResult<WorktreeInfo> {
     let root = repo_root(repo_path).await?;
-    let taken = taken_names(&root).await?;
-    let name = pick_free_name(&taken, seed);
-
     let base_branch = settings.base_branch();
     let _ = cmd::raw(&root, &["fetch", "--quiet", "--no-tags", settings.remote.as_str(), base_branch.as_str()]).await;
     let tracking = format!("refs/remotes/{}", settings.base_ref);
@@ -83,11 +80,30 @@ pub async fn create_workspace(
         );
     }
 
-    let created = worktree::create_worktree(locks, &root, &name, &name, Some(&settings.base_ref)).await?;
+    let created = create_champion_worktree(locks, &root, seed, Some(&settings.base_ref)).await?;
     if settings.set_upstream_on_push {
         set_upstream_on_push(&root, Path::new(&created.path)).await?;
     }
     Ok(created)
+}
+
+/// Creates a temporary workspace on a branch and in a folder, both named after a free champion,
+/// starting from `start_point` (HEAD when `None`). Every workspace the app makes, the ones a run
+/// creates for its agents included, goes through here, so they all follow the same naming.
+///
+/// The name is picked while the repository's permit is held, so two workspaces created at the same
+/// time never get the same name.
+pub async fn create_champion_worktree(
+    locks: &RepoLocks,
+    repo_path: &Path,
+    seed: u64,
+    start_point: Option<&str>,
+) -> AppResult<WorktreeInfo> {
+    let root = repo_root(repo_path).await?;
+    let _permit = locks.acquire(&root).await;
+    let taken = taken_names(&root).await?;
+    let name = pick_free_name(&taken, seed);
+    worktree::add_worktree_locked(&root, &name, &name, start_point).await
 }
 
 /// What archiving a workspace would do, for the confirmation shown before it happens.
