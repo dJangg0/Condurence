@@ -1,13 +1,15 @@
 //! Conductor-style workspaces on real git: a bare origin, a clone with local work the origin does
 //! not have, and workspaces created from the settings. Nothing leaves this machine.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 use condurence_lib::git::locks::RepoLocks;
 use condurence_lib::git::remotes;
 use condurence_lib::settings::RepoGitSettings;
-use condurence_lib::workspaces::{create_workspace, CHAMPIONS};
+use condurence_lib::workspaces::{create_champion_worktree, create_workspace, CHAMPIONS};
 
 fn run_git(dir: &Path, args: &[&str]) -> Output {
     Command::new("git").current_dir(dir).args(args).output().unwrap()
@@ -72,6 +74,33 @@ async fn the_next_workspace_takes_the_next_free_champion() {
     create_workspace(&locks, &work, &settings, 0).await.unwrap();
     let second = create_workspace(&locks, &work, &settings, 0).await.unwrap();
     assert_eq!(second.branch.as_deref(), Some(CHAMPIONS[1]));
+}
+
+/// A run creates its agents' workspaces at the same moment. With the same seed, every one would pick
+/// the same first free champion unless the pick and the creation happen under one permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspaces_created_at_once_get_different_champions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_origin, work) = setup(dir.path());
+    let locks = Arc::new(RepoLocks::default());
+
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let (locks, work) = (locks.clone(), work.clone());
+            tokio::spawn(async move { create_champion_worktree(&locks, &work, 0, None).await })
+        })
+        .collect();
+    let mut branches = Vec::new();
+    for task in tasks {
+        let created = task.await.unwrap().expect("workspace");
+        branches.push(created.branch.expect("a branch"));
+    }
+
+    let unique: HashSet<&String> = branches.iter().collect();
+    assert_eq!(unique.len(), branches.len(), "{branches:?}");
+    for branch in &branches {
+        assert!(CHAMPIONS.contains(&branch.as_str()), "'{branch}' is not a champion name");
+    }
 }
 
 #[tokio::test]

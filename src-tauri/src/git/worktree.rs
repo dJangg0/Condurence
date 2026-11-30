@@ -102,15 +102,22 @@ pub async fn create_worktree(
     folder_name: &str,
     start_point: Option<&str>,
 ) -> AppResult<WorktreeInfo> {
-    if !is_valid_branch(branch_name) {
-        crate::error::bail!("'{branch_name}' is not a valid branch name");
-    }
-    if !is_valid_folder(folder_name) {
-        crate::error::bail!("'{folder_name}' is not a valid workspace folder name");
-    }
-
+    check_names(branch_name, folder_name)?;
     let root = repo_root(repo_path).await?;
-    ensure_worktrees_excluded(&root)?;
+    let _permit = locks.acquire(&root).await;
+    add_worktree_locked(&root, branch_name, folder_name, start_point).await
+}
+
+/// `create_worktree` for a caller that already holds the repository's permit and has checked the
+/// names. `root` is the repository root. Checking that the folder is free and adding it happen under
+/// that one permit, so a name read under it cannot be taken before the worktree exists.
+pub(crate) async fn add_worktree_locked(
+    root: &Path,
+    branch_name: &str,
+    folder_name: &str,
+    start_point: Option<&str>,
+) -> AppResult<WorktreeInfo> {
+    ensure_worktrees_excluded(root)?;
     let target: PathBuf = root.join(WORKTREES_DIR).join(folder_name);
     if target.exists() {
         crate::error::bail!("Workspace folder '{folder_name}' already exists");
@@ -118,9 +125,8 @@ pub async fn create_worktree(
     std::fs::create_dir_all(root.join(WORKTREES_DIR))?;
     let target_str = target.to_string_lossy().into_owned();
 
-    let _permit = locks.acquire(&root).await;
     let branch_ref = format!("refs/heads/{branch_name}");
-    let branch_exists = cmd::raw(&root, &["show-ref", "--verify", "--quiet", &branch_ref])
+    let branch_exists = cmd::raw(root, &["show-ref", "--verify", "--quiet", &branch_ref])
         .await?
         .status
         .success();
@@ -138,14 +144,25 @@ pub async fn create_worktree(
     } else {
         args.extend(["-b", branch_name, target_str.as_str(), start_point.unwrap_or("HEAD")]);
     }
-    cmd::run(&root, &args).await?;
+    cmd::run(root, &args).await?;
 
     let created = canonical(&target);
-    list_worktrees(&root)
+    list_worktrees(root)
         .await?
         .into_iter()
         .find(|wt| canonical(Path::new(&wt.path)) == created)
         .ok_or_else(|| AppError::msg("worktree was created but could not be listed"))
+}
+
+/// Refuses a branch or folder name that the workspace paths cannot take.
+fn check_names(branch_name: &str, folder_name: &str) -> AppResult<()> {
+    if !is_valid_branch(branch_name) {
+        crate::error::bail!("'{branch_name}' is not a valid branch name");
+    }
+    if !is_valid_folder(folder_name) {
+        crate::error::bail!("'{folder_name}' is not a valid workspace folder name");
+    }
+    Ok(())
 }
 
 /// Merges `branch` into `target` in the main checkout. The main checkout must already be

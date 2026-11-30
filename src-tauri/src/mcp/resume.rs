@@ -55,6 +55,10 @@ pub struct Recovered {
     pub handoffs: Vec<Handoff>,
     /// Whether this run merged isolated work onto its own integration branch.
     pub merged_work: bool,
+    /// The integration branch this run merged onto, as its merge events name it. Its name is a champion,
+    /// so it cannot be worked out from the run id. Runs from before champion names used
+    /// `oc/<run>/integration`, and their merge events name that branch too.
+    pub integration_branch: Option<String>,
     /// For a run that was itself resumed: the commit its integration branch started from, which holds
     /// the work it carried over. Work this run merged itself is on top of that.
     pub carried_base: Option<String>,
@@ -142,7 +146,11 @@ pub fn rebuild(events: &[RunEvent]) -> Recovered {
                 recovered.carried_base = payload["integrationBase"].as_str().map(str::to_string);
             }
             "plan" => plan = plan_from_event(payload),
-            "merge" => recovered.merged_work |= payload["state"] == "merged",
+            "merge" if payload["state"] == "merged" => {
+                recovered.merged_work = true;
+                recovered.integration_branch = payload["into"].as_str().map(str::to_string);
+            }
+            "merge" => {}
             "handoff" => {
                 if payload["status"] != "cancelled" {
                     recovered.handoffs.push(Handoff {

@@ -18,6 +18,7 @@ use condurence_lib::graph::{default_graph, AccessLevel, AgentProvider, Orchestra
 use condurence_lib::mcp::{router::Router, server};
 use condurence_lib::pty::PtyManager;
 use condurence_lib::runtime::{events::EventSink, state_db::StateDb};
+use condurence_lib::workspaces::CHAMPIONS;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -336,10 +337,7 @@ async fn run_scenario(
             .expect("approval should resolve");
     }
 
-    let log_path = repo.join("orchestrator-log.json");
-    let finished = wait_for(Duration::from_secs(60), || log_path.exists()).await;
-    assert!(finished, "root orchestrator never finished ({name})");
-    let log: Value = serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+    let log = read_root_log(&repo, &format!("root orchestrator ({name})")).await;
 
     // The root exits once it has written its log, and that exit is what finishes the run. Wait
     // for the record before stopping, so the stop does not overwrite it.
@@ -644,9 +642,7 @@ async fn read_only_agents_cannot_change_their_worktree() {
         .await
         .expect("run should start");
 
-    let log_path = repo.join("orchestrator-log.json");
-    assert!(wait_for(Duration::from_secs(60), || log_path.exists()).await, "root never finished");
-    let log: Value = serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+    let log = read_root_log(&repo, "root").await;
     let (error, parsed, text) = tool_result(&log["results"][0]);
     assert!(!error, "{text}");
     assert_eq!(parsed["status"], "failed", "a read-only change must fail the attempt: {text}");
@@ -680,9 +676,7 @@ async fn planned_tasks_wait_for_their_dependencies() {
         .await
         .expect("run should start");
 
-    let log_path = repo.join("orchestrator-log.json");
-    assert!(wait_for(Duration::from_secs(60), || log_path.exists()).await, "root never finished");
-    let log: Value = serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+    let log = read_root_log(&repo, "root").await;
     let results: Vec<(bool, Value, String)> = log["results"].as_array().unwrap().iter().map(tool_result).collect();
     assert_eq!(results.len(), 4, "{:?}", log);
 
@@ -730,17 +724,34 @@ async fn delegate_through(
         .start_run(repo.to_path_buf(), graph, "ceo".into(), goal.into())
         .await
         .expect("run should start");
-    let log_path = repo.join("orchestrator-log.json");
-    assert!(wait_for(Duration::from_secs(60), || log_path.exists()).await, "root never finished");
-    let log: Value = serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+    let log = read_root_log(repo, "root").await;
     let results = log["results"].as_array().unwrap().iter().map(tool_result).collect();
     (run_id, results)
+}
+
+/// Waits for the root's log and reads it. The fake CLI creates the file empty and writes the JSON when
+/// it closes it, so the file existing is not enough: this waits until the log parses.
+async fn read_root_log(repo: &Path, label: &str) -> Value {
+    let log_path = repo.join("orchestrator-log.json");
+    let mut log = None;
+    let finished = wait_for(Duration::from_secs(60), || {
+        log = std::fs::read_to_string(&log_path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        log.is_some()
+    })
+    .await;
+    assert!(finished, "{label} never finished");
+    log.unwrap()
 }
 
 fn git_show(repo: &Path, spec: &str) -> String {
     let output = Command::new("git").current_dir(repo).args(["show", spec]).output().unwrap();
     assert!(output.status.success(), "git show {spec} failed");
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Every temporary workspace, a run's integration one included, is on a branch named after a champion.
+fn assert_champion_branch(branch: &str) {
+    assert!(CHAMPIONS.contains(&branch), "'{branch}' is not a champion name");
 }
 
 /// Two isolated agents run one after the other. Each one branches from the integration tip, so the
@@ -767,7 +778,7 @@ async fn isolated_work_lands_on_the_integration_branch_in_turn() {
         assert_eq!(parsed["merge"]["state"], "merged", "{text}");
     }
     let into = results[1].1["merge"]["into"].as_str().unwrap().to_string();
-    assert_eq!(into, format!("oc/{}/integration", &run_id[..8]));
+    assert_champion_branch(&into);
     let landed = git_show(&repo, &format!("{into}:README.md"));
     assert_eq!(landed.matches("greeting: hello, world").count(), 2, "both pieces of work are on the branch: {landed}");
 
@@ -1206,7 +1217,7 @@ async fn a_stopped_run_resumes_with_its_plan_its_budgets_and_its_accepted_work()
 
     // b started from a's work: the new integration branch holds both pieces.
     let into = b["merge"]["into"].as_str().unwrap();
-    assert_eq!(into, format!("oc/{}/integration", &second_run[..8]));
+    assert_champion_branch(into);
     let readme = git_show(&repo, &format!("{into}:README.md"));
     assert!(readme.contains("greeting: hello, world"), "a's accepted work must be carried over: {readme}");
     assert!(readme.contains("second-line"), "{readme}");
@@ -1415,7 +1426,6 @@ struct Delegation {
     /// Its tool results, as `(isError, parsed result, raw text)`.
     results: Vec<(bool, Value, String)>,
     repo: PathBuf,
-    run_id: String,
     /// Keeps the repository on disk for as long as the checks read it.
     _dir: tempfile::TempDir,
 }
@@ -1432,7 +1442,7 @@ async fn delegate_with(provider: AgentProvider, name: &str, goal: &str) -> Deleg
     for node in graph.nodes.iter_mut() {
         node.data.provider = provider;
     }
-    let (run_id, results) = delegate_through(&harness, &repo, graph, goal).await;
+    let (_, results) = delegate_through(&harness, &repo, graph, goal).await;
     let log: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("orchestrator-log.json")).unwrap()).unwrap();
     let strings = |value: &Value| -> Vec<String> {
         value.as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect()
@@ -1442,7 +1452,6 @@ async fn delegate_with(provider: AgentProvider, name: &str, goal: &str) -> Deleg
         tools: strings(&log["tools"]),
         results,
         repo,
-        run_id,
         _dir: dir,
     }
 }
@@ -1459,7 +1468,8 @@ async fn a_codex_ceo_delegates_through_the_bridge() {
     assert!(!error, "{text}");
     assert_eq!(parsed["status"], "completed", "{text}");
     assert_eq!(parsed["merge"]["state"], "merged", "{text}");
-    assert_eq!(parsed["merge"]["into"], format!("oc/{}/integration", &run.run_id[..8]));
+    assert_champion_branch(parsed["merge"]["into"].as_str().unwrap());
+    assert_champion_branch(parsed["merge"]["branch"].as_str().unwrap());
     let landed = git_show(&run.repo, &format!("{}:README.md", parsed["merge"]["into"].as_str().unwrap()));
     assert!(landed.contains("greeting: hello, world"), "the developer's work reached the integration branch: {landed}");
 }

@@ -61,13 +61,35 @@ case "$1 $2" in
     exit {auth_exit}
     ;;
   "api --hostname")
-    echo '{{"login":"octocat","id":1,"name":"Octo Cat"}}'
+    case "$*" in
+      *user/orgs*)
+        printf 'octo-org\nlocked-org\n'
+        ;;
+      *)
+        echo '{{"login":"octocat","id":1,"name":"Octo Cat"}}'
+        ;;
+    esac
     ;;
   "config get")
     echo https
     ;;
   "repo list")
-    echo '[{{"nameWithOwner":"octo/demo","url":"https://github.com/octo/demo","isPrivate":false,"description":null}}]'
+    case "$3" in
+      --limit)
+        echo '[{{"nameWithOwner":"octo/demo","url":"https://github.com/octo/demo","isPrivate":false,"description":null}}]'
+        ;;
+      octo-org)
+        echo '[{{"nameWithOwner":"octo-org/tools","url":"https://github.com/octo-org/tools","isPrivate":true,"description":"Shared tooling"}}]'
+        ;;
+      locked-org)
+        echo "Resource protected by organization SAML enforcement." >&2
+        exit 1
+        ;;
+      *)
+        echo "unexpected repo list owner: $3" >&2
+        exit 2
+        ;;
+    esac
     ;;
   "repo clone")
     if [ "$3" = "octo/demo" ]; then
@@ -332,9 +354,20 @@ async fn account_repositories_are_listed_for_the_picker() {
     let tmp = tempfile::tempdir().unwrap();
     let gh = fake_gh(tmp.path(), true);
     let repos = github::list_repositories(Some(&gh), tmp.path()).await.unwrap();
-    assert_eq!(repos.len(), 1);
-    assert_eq!(repos[0].name_with_owner, "octo/demo");
+    let names: Vec<&str> = repos.iter().map(|repo| repo.name_with_owner.as_str()).collect();
+    assert_eq!(names, ["octo/demo", "octo-org/tools"], "own repositories first, then each organization's");
     assert_eq!(repos[0].description, None);
+    assert_eq!(repos[1].description.as_deref(), Some("Shared tooling"));
+    assert!(repos[1].is_private);
+}
+
+#[tokio::test]
+async fn an_organization_that_cannot_be_listed_does_not_hide_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = fake_gh(tmp.path(), true);
+    let repos = github::list_repositories(Some(&gh), tmp.path()).await.unwrap();
+    assert!(repos.iter().all(|repo| !repo.name_with_owner.starts_with("locked-org/")));
+    assert!(repos.iter().any(|repo| repo.name_with_owner == "octo-org/tools"));
 }
 
 #[tokio::test]

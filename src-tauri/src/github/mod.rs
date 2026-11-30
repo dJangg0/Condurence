@@ -156,21 +156,54 @@ pub async fn repo_connection(gh: Option<&Path>, repo_root: &Path) -> AppResult<R
     }
 }
 
-/// Repositories the signed-in account owns, most recently pushed first.
+/// Repositories the signed-in account can pick from: its own first, then those of each
+/// organization it belongs to. Each group keeps `gh`'s order, most recently pushed first.
+///
+/// An organization whose repositories `gh` will not list, such as one that still needs
+/// single sign-on approval for the token, is skipped so it cannot hide the rest.
 pub async fn list_repositories(gh: Option<&Path>, cwd: &Path) -> AppResult<Vec<RepoSummary>> {
     let Some(gh) = gh else {
         crate::error::bail!("{GH_MISSING}");
     };
-    let output = run_gh(
-        gh,
-        cwd,
-        &["repo", "list", "--limit", "200", "--json", "nameWithOwner,url,isPrivate,description"],
-    )
-    .await?;
+    let mut repos = list_owner_repositories(gh, cwd, None).await?;
+    for org in organization_logins(gh, cwd).await {
+        if let Ok(more) = list_owner_repositories(gh, cwd, Some(&org)).await {
+            repos.extend(more);
+        }
+    }
+    Ok(repos)
+}
+
+/// `gh repo list` for the signed-in account (`owner` is `None`) or for one organization.
+async fn list_owner_repositories(gh: &Path, cwd: &Path, owner: Option<&str>) -> AppResult<Vec<RepoSummary>> {
+    let mut args = vec!["repo", "list"];
+    if let Some(owner) = owner {
+        args.push(owner);
+    }
+    args.extend(["--limit", "200", "--json", "nameWithOwner,url,isPrivate,description"]);
+    let output = run_gh(gh, cwd, &args).await?;
     if !output.status.success() {
         crate::error::bail!("{}", first_line(&output.stderr, "gh repo list failed"));
     }
     serde_json::from_slice(&output.stdout).map_err(|e| AppError::msg(format!("unexpected gh output: {e}")))
+}
+
+/// Logins of the organizations the signed-in account belongs to. Empty when `gh` cannot list
+/// them, which leaves the account's own repositories in the picker.
+async fn organization_logins(gh: &Path, cwd: &Path) -> Vec<String> {
+    let args = ["api", "--hostname", HOST, "--paginate", "user/orgs", "--jq", ".[].login"];
+    let Ok(output) = run_gh(gh, cwd, &args).await else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|login| is_valid_owner(login))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Adds `origin` pointing at a GitHub repository the signed-in account can access.
@@ -391,18 +424,22 @@ pub fn is_valid_slug(slug: &str) -> bool {
     let Some((owner, name)) = slug.split_once('/') else {
         return false;
     };
-    // An owner never starts with '-', and refusing it keeps the slug from reading as an option
-    // when it is passed to `gh` as a positional argument.
-    let owner_ok = !owner.is_empty()
-        && owner.len() <= 39
-        && !owner.starts_with('-')
-        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let name_ok = !name.is_empty()
         && name.len() <= 100
         && name != "."
         && name != ".."
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    owner_ok && name_ok
+    is_valid_owner(owner) && name_ok
+}
+
+/// True for an account or organization login GitHub allows.
+fn is_valid_owner(owner: &str) -> bool {
+    // An owner never starts with '-', and refusing it keeps the slug from reading as an option
+    // when it is passed to `gh` as a positional argument.
+    !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Removes `user:secret@` from a URL so credentials never reach the UI.
