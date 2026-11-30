@@ -120,7 +120,9 @@ export function OpenRepositoryDialog({ onOpenPath, onChooseLocal, onClose }: Pro
       >
         <header className="border-b border-zinc-800 px-4 py-3">
           <div className="text-sm font-semibold text-zinc-100">Open repository</div>
-          <div className="text-[11px] text-zinc-500">Clone one of your GitHub repositories, or open a folder you already have.</div>
+          <div className="text-[11px] text-zinc-500">
+            Clone one of your GitHub repositories or your organizations&apos;, or open a folder you already have.
+          </div>
         </header>
 
         <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
