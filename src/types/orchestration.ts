@@ -9,8 +9,12 @@ import type { PullRequestStatus } from "./pulls";
 export type AgentProvider = "claude" | "codex" | "opencode" | "gemini";
 export type WorktreeMode = "shared" | "isolated";
 
-/** `read-only` nodes may read and report, but not edit. The runtime checks their worktree afterwards. */
-export type AccessLevel = "read-write" | "read-only";
+/**
+ * `read-only` nodes may read and report, but not edit. The runtime checks their worktree afterwards.
+ * `verify` nodes also run commands (installs, checks, end-to-end tests) without a prompt, but change no
+ * tracked file. Where the CLI can deny edit tools it does, and for every provider the runtime checks.
+ */
+export type AccessLevel = "read-write" | "read-only" | "verify";
 export type NodeStatus = "idle" | "running" | "waiting_approval" | "error";
 export type RelationType = "delegates_to" | "verifies" | "escalates_to";
 
@@ -26,6 +30,11 @@ export type AgentNodeData = {
   systemPrompt: string;
   worktreeMode: WorktreeMode;
   access: AccessLevel;
+  /**
+   * The role this agent was set up from (see `lib/roles.ts`). While set, the role's mandate, skills, context,
+   * access and isolation are the agent's. Absent for an agent with its own settings.
+   */
+  roleId?: string;
   /** Runtime-only. Always persisted as "idle". */
   status: NodeStatus;
 };

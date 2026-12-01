@@ -73,9 +73,14 @@ pub struct AgentNodeData {
     pub system_prompt: String,
     #[serde(default)]
     pub worktree_mode: WorktreeMode,
-    /// `read-only` for reviewers and planners, which may read and report but not edit.
+    /// `read-only` for reviewers and planners, which may read and report but not edit. `verify` for
+    /// debuggers and QA, which also run commands (installs, checks, end-to-end tests) but change no tracked file.
     #[serde(default)]
     pub access: AccessLevel,
+    /// The role this node was set up from, a file in `.orchestrator/roles/` or a built-in. Empty for a
+    /// node with its own settings. Left out of `graph.json` while empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_id: String,
     /// Runtime-only. Persisted as `idle` so topology diffs stay clean.
     #[serde(default)]
     pub status: NodeStatus,
@@ -155,13 +160,17 @@ pub enum WorktreeMode {
 }
 
 /// What a node may change. A `read-only` node is launched in its provider's read-only mode where
-/// the CLI has one, and the runtime checks that its worktree was left as it was found.
+/// the CLI has one, and the runtime checks that its worktree was left as it was found. A `verify`
+/// node may also run commands, so it can install, test and run end-to-end checks without a prompt. The
+/// CLIs that can deny edit tools (Claude) do, and for every provider the runtime checks afterwards
+/// that no tracked file changed.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccessLevel {
     #[default]
     ReadWrite,
     ReadOnly,
+    Verify,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -197,6 +206,19 @@ fn default_max_retries() -> u32 {
 /// Starter topology: a CEO orchestrator delegating to an isolated developer, who is
 /// verified by a shared debugger that can escalate back to the CEO behind an approval gate.
 pub fn default_graph() -> OrchestrationGraph {
+    let mut graph = starter_graph();
+    // The starter agents are set up from the built-in roles, so what a role says and what the starter
+    // topology does cannot drift apart.
+    for (node_id, role_id) in [("ceo", "ceo"), ("senior-dev", "senior-developer"), ("debugger", "debugger-qa")] {
+        let role = crate::roles::builtin_role(role_id).expect("the starter roles are built in");
+        if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == node_id) {
+            crate::roles::apply_to_node(&mut node.data, &role);
+        }
+    }
+    graph
+}
+
+fn starter_graph() -> OrchestrationGraph {
     OrchestrationGraph {
         version: 1,
         default_worktree_strategy: WorktreeMode::Isolated,
@@ -216,6 +238,7 @@ pub fn default_graph() -> OrchestrationGraph {
                     system_prompt: "Decompose user goals into scoped tasks and delegate via MCP tools.".into(),
                     worktree_mode: WorktreeMode::Shared,
                     access: AccessLevel::ReadWrite,
+                    role_id: String::new(),
                     status: NodeStatus::Idle,
                 },
             },
@@ -234,6 +257,7 @@ pub fn default_graph() -> OrchestrationGraph {
                     system_prompt: "Implement the delegated task. Keep changes small and commit when done.".into(),
                     worktree_mode: WorktreeMode::Isolated,
                     access: AccessLevel::ReadWrite,
+                    role_id: String::new(),
                     status: NodeStatus::Idle,
                 },
             },
@@ -252,6 +276,7 @@ pub fn default_graph() -> OrchestrationGraph {
                     system_prompt: "Review the delegated changes against their acceptance criteria and the gate output. Isolate each failure and report it with evidence. You cannot edit files: send the fix back to the developer.".into(),
                     worktree_mode: WorktreeMode::Shared,
                     access: AccessLevel::ReadOnly,
+                    role_id: String::new(),
                     status: NodeStatus::Idle,
                 },
             },

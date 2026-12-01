@@ -262,6 +262,11 @@ pub fn stream_key(edge_id: &str, caller_instance: &str, task_id: Option<&str>) -
     }
 }
 
+/// The edge a stream key belongs to: everything before the `#task` or `@caller` suffix.
+fn edge_of_stream(stream_name: &str) -> &str {
+    stream_name.split(['#', '@']).next().unwrap_or(stream_name)
+}
+
 /// Counts an attempt on the stream, or refuses it. A refused attempt is not counted.
 pub fn begin_attempt(stream: &mut TaskStream, max_retries: u32, label: &str) -> AppResult<u32> {
     match stream.phase {
@@ -392,6 +397,14 @@ type PlanItem = (String, String, Vec<String>);
 /// Reads a plan. Ids are well formed and unique, every dependency names a task in the plan, and the
 /// dependencies form no cycle, so the plan can always be followed to its end.
 pub fn parse_plan(args: &Value) -> AppResult<Vec<PlanItem>> {
+    let plan = parse_plan_items(args)?;
+    check_dependencies(&plan)?;
+    Ok(plan)
+}
+
+/// [`parse_plan`] without the dependency check, for a replan: the new tasks may depend on tasks that
+/// have already started and are not restated, so the check runs once they are merged in.
+fn parse_plan_items(args: &Value) -> AppResult<Vec<PlanItem>> {
     let items = args
         .get("tasks")
         .and_then(Value::as_array)
@@ -429,7 +442,13 @@ pub fn parse_plan(args: &Value) -> AppResult<Vec<PlanItem>> {
         };
         plan.push((id.to_string(), excerpt(title, MAX_PLAN_TITLE_CHARS), depends_on));
     }
-    for (id, _, depends_on) in &plan {
+    Ok(plan)
+}
+
+/// Every dependency names a task in the plan, no task waits for itself, and the dependencies form no
+/// cycle, so the plan can always be followed to its end.
+fn check_dependencies(plan: &[PlanItem]) -> AppResult<()> {
+    for (id, _, depends_on) in plan {
         if depends_on.iter().any(|dep| dep == id) {
             crate::error::bail!("task '{id}' depends on itself");
         }
@@ -448,37 +467,33 @@ pub fn parse_plan(args: &Value) -> AppResult<Vec<PlanItem>> {
             None => crate::error::bail!("the plan's dependencies form a cycle"),
         }
     }
-    Ok(plan)
+    Ok(())
 }
 
-/// The plan after the root replaces it with `items`. A task that has started keeps its state and
-/// cannot be dropped, so a replan never rewrites history.
+/// The plan after the root replaces it with `items`. A task that has started is kept as it is, with its
+/// state, even when `items` leaves it out, so a replan never rewrites history and a new task can be
+/// added by sending only that task. Tasks that have not started are replaced by what `items` says.
 pub fn merge_plan(old: &[PlannedTask], items: Vec<PlanItem>) -> AppResult<Vec<PlannedTask>> {
-    for task in old {
-        let kept = items.iter().any(|(id, _, _)| *id == task.id);
-        if !kept && task.state != PlanState::Pending {
-            crate::error::bail!("task '{}' has started and cannot be dropped from the plan", task.id);
-        }
+    let mut merged: Vec<PlannedTask> = old
+        .iter()
+        .filter(|task| task.state != PlanState::Pending && !items.iter().any(|(id, _, _)| *id == task.id))
+        .cloned()
+        .collect();
+    for (id, title, depends_on) in items {
+        let state = old.iter().find(|task| task.id == id).map(|task| task.state).unwrap_or(PlanState::Pending);
+        merged.push(PlannedTask { id, title, depends_on, state });
     }
-    Ok(items
-        .into_iter()
-        .map(|(id, title, depends_on)| {
-            let state = old.iter().find(|task| task.id == id).map(|task| task.state).unwrap_or(PlanState::Pending);
-            PlannedTask {
-                id,
-                title,
-                depends_on,
-                state,
-            }
-        })
-        .collect())
+    let as_items: Vec<PlanItem> =
+        merged.iter().map(|task| (task.id.clone(), task.title.clone(), task.depends_on.clone())).collect();
+    check_dependencies(&as_items)?;
+    Ok(merged)
 }
 
 /// Why a named task may not start now, or `None` when it may. A task must be in the plan, and every
 /// task it depends on must be accepted.
 pub fn plan_blocker(plan: &[PlannedTask], task_id: &str) -> Option<String> {
     let Some(task) = plan.iter().find(|task| task.id == task_id) else {
-        return Some(format!("task '{task_id}' is not in the plan. Plan it with plan_tasks first."));
+        return Some(format!("task '{task_id}' is not in the plan. Add it with plan_tasks: send just this task and what it depends on, since tasks that have started are kept. Then delegate it again."));
     };
     let waiting: Vec<&str> = task
         .depends_on
@@ -516,6 +531,8 @@ struct Admission<'a> {
     /// Whether the target shares the caller's worktree, and whether it writes there.
     shared: bool,
     writes: bool,
+    /// A `delegate_to_*` call. Only delegations are held to the plan.
+    delegation: bool,
 }
 
 /// An admitted call: its attempt number, the instance number reserved for it, and its place in
@@ -538,6 +555,11 @@ pub struct ActiveInstance {
 /// Everything one active run needs. Immutable topology snapshot plus runtime bookkeeping.
 pub struct RunContext {
     pub run_id: String,
+    /// Delegated agents run without permission prompts, for development. The root asks its questions
+    /// before it delegates, because nobody answers once its team is working.
+    pub unattended: bool,
+    /// The checkout the run works in: the workspace it was started from. The root agent and every
+    /// shared agent work here, and isolated agents branch from its HEAD. Other workspaces are untouched.
     pub repo_root: PathBuf,
     pub graph: OrchestrationGraph,
     pub goal: String,
@@ -549,6 +571,9 @@ pub struct RunContext {
     pub gates: Vec<Gate>,
     instances: DashMap<String, Arc<Instance>>,
     tasks: DashMap<String, TaskStream>,
+    /// Failed or blocked attempts in a row on each edge, across every task id. A new task id starts a
+    /// fresh task budget, so this is what stops a retry that only renames the work. A pass resets it.
+    edge_failures: DashMap<String, u32>,
     /// The plan the root wrote. Empty until it plans, and then named tasks must come from it.
     plan: Mutex<Vec<PlannedTask>>,
     /// Delegated instances running right now, and the worktree each one works in.
@@ -584,6 +609,7 @@ impl RunContext {
     ) -> Self {
         Self {
             run_id,
+            unattended: false,
             repo_root,
             graph,
             goal,
@@ -594,6 +620,7 @@ impl RunContext {
             gates,
             instances: DashMap::new(),
             tasks: DashMap::new(),
+            edge_failures: DashMap::new(),
             plan: Mutex::new(Vec::new()),
             active: DashMap::new(),
             integration: tokio::sync::Mutex::new(None),
@@ -651,7 +678,13 @@ impl RunContext {
                 );
             }
         }
-        let attempt = self.admit_attempt(request.stream_name, request.task_id, request.label, request.max_retries)?;
+        let attempt = self.admit_attempt(
+            request.stream_name,
+            request.task_id,
+            request.label,
+            request.max_retries,
+            request.delegation,
+        )?;
         let instance_no = self.next_instance_no(request.target);
         let instance_id = format!("{}.{instance_no}", request.target);
         // An isolated agent has a worktree of its own, which does not exist yet. Its placeholder
@@ -678,10 +711,19 @@ impl RunContext {
     /// Admits one attempt on a task, or refuses it. A run with a plan takes named tasks only, and a
     /// named task must be ready under that plan. Then the task's budget is charged. A refusal
     /// charges nothing, and the error says why, so the caller can change its plan or its approach.
-    fn admit_attempt(&self, stream_name: &str, task_id: Option<&str>, label: &str, max_retries: u32) -> AppResult<u32> {
+    fn admit_attempt(
+        &self,
+        stream_name: &str,
+        task_id: Option<&str>,
+        label: &str,
+        max_retries: u32,
+        delegation: bool,
+    ) -> AppResult<u32> {
         {
             let plan = lock(&self.plan);
-            if !plan.is_empty() {
+            // Only handing out work follows the plan. A verification or an escalation is not a planned
+            // task, so it is not asked for a task id from the plan.
+            if delegation && !plan.is_empty() {
                 match task_id {
                     None => crate::error::bail!(
                         "this run has a plan, so name the task with a task_id from the plan"
@@ -693,6 +735,13 @@ impl RunContext {
                     }
                 }
             }
+        }
+        let edge = edge_of_stream(stream_name);
+        let failures = self.edge_failures.get(edge).map(|count| *count).unwrap_or(0);
+        if failures >= max_retries {
+            crate::error::bail!(
+                "this route has had {failures} failed or blocked attempts in a row, so another attempt under '{label}' would not help. Do not retry or rename the task. Stop and tell the user what blocked it, and ask how to proceed."
+            );
         }
         let attempt = {
             let mut stream = self
@@ -804,8 +853,9 @@ struct Launched {
     result_file: Option<PathBuf>,
     /// Files made for this session, removed when it ends.
     session_files: Vec<PathBuf>,
-    /// A read-only agent's worktree as it was before it started, to check it was left alone.
-    read_only_snapshot: Option<String>,
+    /// An agent that may not change what it works on: its access, and its worktree as it was before it
+    /// started, to check it was left alone.
+    access_snapshot: Option<(AccessLevel, String)>,
 }
 
 pub struct Router {
@@ -943,7 +993,7 @@ impl Router {
         if !instance.is_root {
             crate::error::bail!("only the orchestrator plans the run; report your result instead");
         }
-        let items = parse_plan(args)?;
+        let items = parse_plan_items(args)?;
         let next = {
             let mut plan = lock(&run.plan);
             let next = merge_plan(&plan, items)?;
@@ -1020,7 +1070,8 @@ impl Router {
         });
         // A shared worktree runs one writer at a time, and a reader cannot share it with a writer.
         // An isolated agent has its own worktree, so it never collides with anything.
-        let writes = target.data.access == AccessLevel::ReadWrite;
+        // A verifying agent installs and builds, so it does not share a worktree with a writer.
+        let writes = target.data.access != AccessLevel::ReadOnly;
         let admission = run.admit(Admission {
             target: target_id,
             stream_name: &stream_name,
@@ -1031,6 +1082,7 @@ impl Router {
             caller_worktree: &parent.worktree,
             shared: target.data.worktree_mode == WorktreeMode::Shared,
             writes,
+            delegation: relation == RelationType::DelegatesTo,
         });
         let admitted = match admission {
             Ok(admitted) => admitted,
@@ -1126,7 +1178,7 @@ impl Router {
                 ));
             }
         };
-        let Launched { instance, session, worktree, report_rx, result_file, session_files, read_only_snapshot } = launched;
+        let Launched { instance, session, worktree, report_rx, result_file, session_files, access_snapshot } = launched;
         self.set_status(run, target_id, NodeStatus::Running, None, Some(session.id.clone()));
         run.instance_started(target_id);
 
@@ -1149,13 +1201,14 @@ impl Router {
         let others_running = run.instance_ended(target_id) > 0;
         // The diff is taken before the gates run, so it shows the agent's work and nothing else.
         let stat = diff_stat(&worktree).await;
-        // A read-only agent must leave the worktree as it found it, whatever it reported.
-        let outcome = match read_only_snapshot {
-            Some(before) => {
-                if fingerprint(&worktree).await == before {
+        // A read-only agent must leave the worktree as it found it, and a verifying one must leave its tracked
+        // files as it found them, whatever it reported. This is checked for every provider.
+        let outcome = match access_snapshot {
+            Some((access, before)) => {
+                if access_fingerprint(access, &worktree).await == before {
                     outcome
                 } else {
-                    read_only_violation(outcome, &stat)
+                    access_violation(access, outcome, &stat)
                 }
             }
             None => outcome,
@@ -1242,17 +1295,22 @@ impl Router {
         run.instances.insert(instance_id.clone(), instance.clone());
 
         let started: AppResult<_> = async {
-            let system = compiler::instructions(&run.graph, target, &run.repo_root, true);
+            let mut system = compiler::instructions(&run.graph, target, &run.repo_root, true);
+            if run.unattended {
+                system.push_str(compiler::CHILD_UNATTENDED_RULE);
+            }
             let invocation = self.build_invocation(run, target, Mode::Headless, &system, prompt, &instance_id, false)?;
             let result_file = invocation.result_file.clone();
             let session_files: Vec<PathBuf> = invocation.cleanup.iter().cloned().chain(result_file.clone()).collect();
-            // A read-only agent is checked against the worktree as it was before it started.
-            let read_only_snapshot = match target.data.access {
-                AccessLevel::ReadOnly => Some(fingerprint(&worktree).await),
+            // A read-only or verifying agent is checked against the worktree as it was before it started.
+            let access_snapshot = match target.data.access {
+                AccessLevel::ReadOnly | AccessLevel::Verify => {
+                    Some((target.data.access, access_fingerprint(target.data.access, &worktree).await))
+                }
                 AccessLevel::ReadWrite => None,
             };
             match self.spawn_session(run, &instance, invocation, &worktree) {
-                Ok(session) => Ok((session, result_file, session_files, read_only_snapshot)),
+                Ok(session) => Ok((session, result_file, session_files, access_snapshot)),
                 Err(error) => {
                     remove_session_files(&session_files);
                     Err(error)
@@ -1261,14 +1319,14 @@ impl Router {
         }
         .await;
         match started {
-            Ok((session, result_file, session_files, read_only_snapshot)) => Ok(Launched {
+            Ok((session, result_file, session_files, access_snapshot)) => Ok(Launched {
                 instance,
                 session,
                 worktree,
                 report_rx,
                 result_file,
                 session_files,
-                read_only_snapshot,
+                access_snapshot,
             }),
             Err(error) => {
                 run.instances.remove(&instance_id);
@@ -1289,6 +1347,14 @@ impl Router {
         if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
             settle_attempt(&mut stream, outcome.status == "completed", signature.as_deref());
             stream.last_failure = failure_evidence(info.attempt, &outcome);
+        }
+        {
+            let mut failures = run.edge_failures.entry(edge_of_stream(info.stream_name).to_string()).or_insert(0);
+            if outcome.status == "completed" {
+                *failures = 0;
+            } else {
+                *failures += 1;
+            }
         }
         let task_state = run
             .tasks
@@ -1552,7 +1618,17 @@ impl Router {
             instance_id,
             token: &run.token,
         };
-        compiler::invocation_with_access(
+        // What a delegated agent may run without asking comes from the project, worked out here each time, so
+        // nothing has to be set up in the repository first.
+        let grants = super::permissions::Grants {
+            commands: if mode == Mode::Headless { super::permissions::project_allow_rules(&run.repo_root) } else { Vec::new() },
+            // Every provider's CLI would stop to ask before the orchestrator's own tools, so none of them is left to ask.
+            orchestrator_tools: compiler::tool_descriptors(&run.graph, &node.id, mode == Mode::Headless)
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(String::from))
+                .collect(),
+        };
+        compiler::invocation_full(
             node.data.provider,
             mode,
             &node.data.model,
@@ -1563,6 +1639,8 @@ impl Router {
             &run.run_dir,
             node.data.access,
             plan,
+            run.unattended,
+            &grants,
         )
     }
 
@@ -1727,8 +1805,9 @@ impl Router {
         graph: OrchestrationGraph,
         root_node_id: String,
         goal: String,
+        unattended: bool,
     ) -> AppResult<String> {
-        self.launch_run(repo_root, graph, root_node_id, goal, None).await
+        self.launch_run(repo_root, graph, root_node_id, goal, None, unattended).await
     }
 
     /// Starts a new run that continues `earlier_run_id`, a run that was interrupted or stopped. The new
@@ -1741,6 +1820,7 @@ impl Router {
         earlier_run_id: &str,
         repo_root: PathBuf,
         graph: OrchestrationGraph,
+        unattended: bool,
     ) -> AppResult<String> {
         let earlier = self
             .db
@@ -1762,7 +1842,7 @@ impl Router {
             recovered,
             integration_base,
         };
-        self.launch_run(repo_root, graph, earlier.root_node_id, earlier.goal, Some(resume)).await
+        self.launch_run(repo_root, graph, earlier.root_node_id, earlier.goal, Some(resume), unattended).await
     }
 
     /// The commit a resumed run's integration branch should start from, so the work the earlier run
@@ -1809,6 +1889,7 @@ impl Router {
         root_node_id: String,
         goal: String,
         resume: Option<Resume>,
+        unattended: bool,
     ) -> AppResult<String> {
         let goal = goal.trim().to_string();
         if goal.is_empty() {
@@ -1823,6 +1904,8 @@ impl Router {
 
         // Read before anything is recorded, so a broken gates file refuses the run outright.
         let gates = gates::load(&repo_root)?;
+        // A role that is missing, or skills that cannot be found, refuse the run here and not halfway through it.
+        crate::roles::check_graph(&repo_root, &graph)?;
         let run_id = Uuid::new_v4().to_string();
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let mut context = RunContext::new(
@@ -1835,6 +1918,7 @@ impl Router {
             root_node_id.clone(),
             gates,
         );
+        context.unattended = unattended;
         if let Some(resume) = &resume {
             context.restore(&resume.recovered, resume.integration_base.clone());
         }
@@ -1871,7 +1955,10 @@ impl Router {
         // unknown run is refused with 401.
         self.runs.insert(run_id.clone(), run.clone());
 
-        let system = compiler::instructions(&run.graph, &root, &run.repo_root, false);
+        let mut system = compiler::instructions(&run.graph, &root, &run.repo_root, false);
+        if run.unattended {
+            compiler::add_unattended_rule(&mut system, &run.graph, &root);
+        }
         let prompt = match &resume {
             Some(resume) => resume::brief(&goal, &resume.recovered),
             None => format!("# Goal\n{goal}"),
@@ -2274,23 +2361,52 @@ async fn fingerprint(worktree: &Path) -> String {
     out
 }
 
-/// A read-only agent changed its worktree. Whatever it reported, the attempt failed, and the same
-/// violation twice stalls the task like any other repeated failure.
-fn read_only_violation(outcome: Outcome, stat: &str) -> Outcome {
+/// What a worktree looks like to an agent with this access. A read-only agent must leave all of it as it
+/// was. A verifying agent runs installs, builds and tests, which write ignored and untracked output, so
+/// only what git tracks counts for it: the content of every tracked file against HEAD.
+async fn access_fingerprint(access: AccessLevel, worktree: &Path) -> String {
+    match access {
+        AccessLevel::Verify => tracked_fingerprint(worktree).await,
+        _ => fingerprint(worktree).await,
+    }
+}
+
+/// The tracked files' changes against the base, content included. Untracked and ignored files are not part of it.
+async fn tracked_fingerprint(worktree: &Path) -> String {
+    // The commit is part of the fingerprint: an agent that edits a tracked file and commits it leaves the
+    // diff against the new HEAD empty, so the moved HEAD is what shows it.
+    let head = cmd::run(worktree, &["rev-parse", "--verify", "-q", "HEAD"]).await.ok().map(|out| out.trim().to_string());
+    let base = head.clone().map(|_| "HEAD".to_string()).unwrap_or_else(|| EMPTY_TREE.to_string());
+    let diff = cmd::run(worktree, &["diff", "--no-ext-diff", "--binary", base.as_str()]).await.unwrap_or_default();
+    format!("{}\n{diff}", head.unwrap_or_default())
+}
+
+/// A read-only agent changed its worktree, or a verifying one changed a tracked file. Whatever it
+/// reported, the attempt failed, and the same violation twice stalls the task like any other repeated failure.
+fn access_violation(access: AccessLevel, outcome: Outcome, stat: &str) -> Outcome {
     let changes = if stat.is_empty() {
         "the worktree changed".to_string()
     } else {
         stat.to_string()
     };
+    let (rule, headline, signature) = match access {
+        AccessLevel::Verify => (
+            "This agent may run commands but not change tracked files, yet these changed while it ran",
+            "Verifying agent changed tracked files",
+            "access verify violation",
+        ),
+        _ => (
+            "This agent is read-only, but its worktree changed while it ran",
+            "Read-only agent changed files",
+            "access read-only violation",
+        ),
+    };
     Outcome {
         status: "failed".into(),
-        summary: format!(
-            "{}\n\nThis agent is read-only, but its worktree changed while it ran:\n{changes}",
-            outcome.summary
-        ),
-        headline: "Read-only agent changed files".into(),
+        summary: format!("{}\n\n{rule}:\n{changes}", outcome.summary),
+        headline: headline.into(),
         detail: ReportDetail {
-            failure_signature: Some("access read-only violation".into()),
+            failure_signature: Some(signature.into()),
             ..outcome.detail.clone()
         },
         ..outcome
@@ -2604,6 +2720,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edge_of_stream_strips_the_task_or_caller_suffix() {
+        assert_eq!(edge_of_stream(&stream_key("e1", "ceo.0", Some("login"))), "e1");
+        assert_eq!(edge_of_stream(&stream_key("e1", "ceo.0", None)), "e1");
+        assert_eq!(edge_of_stream("e1"), "e1");
+    }
+
     use super::*;
 
     #[test]
@@ -2762,9 +2885,13 @@ mod tests {
             PlannedTask { id: "a".into(), title: "A".into(), depends_on: vec![], state: PlanState::Accepted },
             PlannedTask { id: "b".into(), title: "B".into(), depends_on: vec!["a".into()], state: PlanState::Pending },
         ];
-        // Dropping an accepted task is a rewrite of history, so it is refused.
-        assert!(merge_plan(&old, vec![("b".into(), "B".into(), vec![])]).is_err());
-        // Keeping it keeps its state, and an unstarted task can be rewritten freely.
+        // Leaving a started task out does not drop it, and an unstarted one left out is dropped.
+        let only_new = merge_plan(&old, vec![("c".into(), "C".into(), vec!["a".into()])]).unwrap();
+        let ids: Vec<&str> = only_new.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(only_new[0].state, PlanState::Accepted);
+        assert_eq!(only_new[1].state, PlanState::Pending, "a new task can depend on a task it did not restate");
+        // Restating a started task keeps its state, and an unstarted task can be rewritten freely.
         let merged = merge_plan(
             &old,
             vec![
@@ -2778,6 +2905,23 @@ mod tests {
         assert_eq!(merged[1].title, "B, revised");
         assert_eq!(merged[1].state, PlanState::Pending);
         assert_eq!(merged[2].state, PlanState::Pending);
+        // The merged plan is still checked: a dependency on a task that was dropped is refused.
+        assert!(merge_plan(&old, vec![("c".into(), "C".into(), vec!["b".into()])]).is_err());
+        assert!(merge_plan(&old, vec![("c".into(), "C".into(), vec!["c".into()])]).is_err());
+    }
+
+    #[test]
+    fn only_a_delegation_has_to_come_from_the_plan() {
+        let run = test_run();
+        run.plan.lock().unwrap().extend(
+            merge_plan(&[], vec![("a".into(), "A".into(), vec![])]).unwrap(),
+        );
+        assert!(run.admit_attempt("e1@ceo.0", None, "x", 3, true).is_err(), "a delegation must name a planned task");
+        let ghost = run.admit_attempt("e1#ghost", Some("ghost"), "ghost", 3, true).unwrap_err().to_string();
+        assert!(ghost.contains("Add it with plan_tasks"), "{ghost}");
+        // A verification or an escalation is not a planned task: it is admitted with or without an id.
+        assert_eq!(run.admit_attempt("e2@dev.0", None, "verifies with qa", 3, false).unwrap(), 1);
+        assert_eq!(run.admit_attempt("e3#ghost", Some("ghost"), "ghost", 3, false).unwrap(), 1);
     }
 
     #[test]
@@ -2807,7 +2951,7 @@ mod tests {
             Vec::new(),
         );
         // No plan yet: unnamed calls are admitted as they always were.
-        assert_eq!(run.admit_attempt("e1@ceo.0", None, "delegates to senior-dev", 3).unwrap(), 1);
+        assert_eq!(run.admit_attempt("e1@ceo.0", None, "delegates to senior-dev", 3, true).unwrap(), 1);
 
         run.plan.lock().unwrap().extend(
             merge_plan(
@@ -2816,13 +2960,26 @@ mod tests {
             )
             .unwrap(),
         );
-        let unnamed = run.admit_attempt("e1@ceo.0", None, "x", 3).unwrap_err().to_string();
+        let unnamed = run.admit_attempt("e1@ceo.0", None, "x", 3, true).unwrap_err().to_string();
         assert!(unnamed.contains("task_id"), "unexpected refusal: {unnamed}");
-        let waiting = run.admit_attempt("e1#b", Some("b"), "b", 3).unwrap_err().to_string();
+        let waiting = run.admit_attempt("e1#b", Some("b"), "b", 3, true).unwrap_err().to_string();
         assert!(waiting.contains("waits for a"), "unexpected refusal: {waiting}");
 
-        assert_eq!(run.admit_attempt("e1#a", Some("a"), "a", 3).unwrap(), 1);
+        assert_eq!(run.admit_attempt("e1#a", Some("a"), "a", 3, true).unwrap(), 1);
         assert_eq!(run.plan.lock().unwrap()[0].state, PlanState::Running);
+    }
+
+    #[test]
+    fn a_route_refuses_new_task_ids_after_max_retries_failures_in_a_row_and_a_pass_resets_it() {
+        let run = test_run();
+        run.edge_failures.insert("e1".into(), 2);
+        assert_eq!(run.admit_attempt("e1#a", Some("a"), "a", 3, true).unwrap(), 1);
+        run.edge_failures.insert("e1".into(), 3);
+        let refused = run.admit_attempt("e1#renamed", Some("renamed"), "renamed", 3, true).unwrap_err().to_string();
+        assert!(refused.contains("3 failed or blocked attempts in a row"), "{refused}");
+        assert_eq!(run.admit_attempt("e2#a", Some("a"), "a", 3, true).unwrap(), 1, "another route is unaffected");
+        run.edge_failures.insert("e1".into(), 0);
+        assert_eq!(run.admit_attempt("e1#again", Some("again"), "again", 3, true).unwrap(), 1);
     }
 
     fn test_run() -> Arc<RunContext> {
@@ -2865,6 +3022,7 @@ mod tests {
         // senior-dev.1 delegates to a debugger, which takes its place in `active` as soon as it is admitted.
         let admitted = run
             .admit(Admission {
+                delegation: true,
                 target: "debugger",
                 stream_name: "e2@senior-dev.1",
                 task_id: None,
@@ -2902,6 +3060,7 @@ mod tests {
         let run = test_run();
         let repo = PathBuf::from("/repo");
         let request = || Admission {
+                delegation: true,
             target: "senior-dev",
             stream_name: "e1@ceo.0",
             task_id: None,
@@ -2928,6 +3087,7 @@ mod tests {
         let repo = PathBuf::from("/repo");
         let writer = run
             .admit(Admission {
+                delegation: true,
                 target: "senior-dev",
                 stream_name: "e1@ceo.0",
                 task_id: None,
@@ -2940,6 +3100,7 @@ mod tests {
             })
             .unwrap();
         let isolated = run.admit(Admission {
+                delegation: true,
             target: "debugger",
             stream_name: "e2@ceo.0",
             task_id: None,
@@ -2978,6 +3139,65 @@ mod tests {
         assert_ne!(base, untracked, "a new file is a change");
         std::fs::write(dir.path().join("new.txt"), "hello there").unwrap();
         assert_ne!(untracked, fingerprint(dir.path()).await, "a further edit to a changed file is a change");
+    }
+
+    #[tokio::test]
+    async fn a_verifying_agent_may_write_output_but_not_change_a_tracked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.path().join("app.ts"), "export const a = 1;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let before = access_fingerprint(AccessLevel::Verify, dir.path()).await;
+        // What an install, a build and an end-to-end run leave behind.
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::create_dir_all(dir.path().join("test-results")).unwrap();
+        std::fs::write(dir.path().join("test-results/report.json"), "{}").unwrap();
+        assert_eq!(before, access_fingerprint(AccessLevel::Verify, dir.path()).await, "ignored and untracked output is allowed");
+        assert_eq!(
+            access_fingerprint(AccessLevel::ReadOnly, dir.path()).await,
+            fingerprint(dir.path()).await,
+            "a read-only agent is still held to the whole worktree"
+        );
+        assert_ne!(before, fingerprint(dir.path()).await, "which does see the untracked output");
+        std::fs::write(dir.path().join("app.ts"), "export const a = 2;\n").unwrap();
+        assert_ne!(before, access_fingerprint(AccessLevel::Verify, dir.path()).await, "editing a tracked file is a violation");
+        std::fs::write(dir.path().join("app.ts"), "export const a = 1;\n").unwrap();
+        assert_eq!(before, access_fingerprint(AccessLevel::Verify, dir.path()).await, "putting it back clears it");
+        // Committing an edit empties the diff against the new HEAD, but the moved HEAD still counts.
+        std::fs::write(dir.path().join("app.ts"), "export const a = 3;\n").unwrap();
+        git(&["commit", "-q", "-am", "sneaky"]);
+        assert_ne!(before, access_fingerprint(AccessLevel::Verify, dir.path()).await, "a commit is a change");
+    }
+
+    #[test]
+    fn a_violation_says_which_rule_the_agent_broke() {
+        let outcome = || Outcome {
+            status: "completed".into(),
+            summary: "all good".into(),
+            headline: "done".into(),
+            detail: ReportDetail::default(),
+            exit_code: Some(0),
+        };
+        let verify = access_violation(AccessLevel::Verify, outcome(), " app.ts | 2 +-");
+        assert_eq!(verify.status, "failed");
+        assert!(verify.summary.contains("may run commands but not change tracked files"), "{}", verify.summary);
+        assert_eq!(verify.detail.failure_signature.as_deref(), Some("access verify violation"));
+        let read_only = access_violation(AccessLevel::ReadOnly, outcome(), "");
+        assert!(read_only.summary.contains("is read-only"), "{}", read_only.summary);
+        assert_eq!(read_only.detail.failure_signature.as_deref(), Some("access read-only violation"));
     }
 
     fn gate_result(id: &str, passed: bool, output: &str) -> GateResult {

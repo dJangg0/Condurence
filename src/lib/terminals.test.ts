@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sessionsIn, shownSession } from "./terminals";
+import { nextShellLabel, sessionsIn, shownSession } from "./terminals";
 
 const claude = { id: "a", cwd: "/w/ahri", label: "Claude" };
 const shell = { id: "b", cwd: "/w/ahri", label: "Shell" };
@@ -38,5 +38,18 @@ describe("shownSession", () => {
     const after = [...all, { id: "d", cwd: "/w/beirut", label: "Shell" }];
     expect(sessionsIn(after, "/w/beirut").map((s) => s.id)).toEqual(["c", "d"]);
     expect(sessionsIn(after, "/w/ahri")).toEqual([claude, shell]);
+  });
+});
+
+describe("nextShellLabel", () => {
+  it("names the first shell Shell, then numbers the rest", () => {
+    expect(nextShellLabel([])).toBe("Shell");
+    expect(nextShellLabel(["Shell"])).toBe("Shell 2");
+    expect(nextShellLabel(["Shell", "Shell 2"])).toBe("Shell 3");
+  });
+
+  it("reuses a label that was freed, and ignores other terminals", () => {
+    expect(nextShellLabel(["Shell", "Shell 3"])).toBe("Shell 2");
+    expect(nextShellLabel(["Claude", "Review"])).toBe("Shell");
   });
 });

@@ -205,7 +205,7 @@ async fn usage_meter_end_to_end() {
 
     // 1. A run starts, its root CLI writes a session log and exits.
     let run_id = router
-        .start_run(repo.clone(), two_node_graph(), "ceo".into(), "measure my usage".into())
+        .start_run(repo.clone(), two_node_graph(), "ceo".into(), "measure my usage".into(), false)
         .await
         .expect("run should start");
     let finished = wait_for(Duration::from_secs(30), || sink.saw_status(&run_id, "ceo", "idle")).await;

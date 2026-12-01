@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod compiler;
+pub mod permissions;
 pub mod resume;
 pub mod router;
 pub mod server;

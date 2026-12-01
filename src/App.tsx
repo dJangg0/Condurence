@@ -15,6 +15,7 @@ import { Sidebar, type ViewMode } from "./components/Sidebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { WorkspaceView, type Session } from "./components/WorkspaceView";
 import { disposeTerminal } from "./lib/terminalStore";
+import { sessionsIn } from "./lib/terminals";
 import type { RepoMetadata, RepoRecord, WorktreeInfo } from "./types/orchestration";
 import type { BranchPull } from "./types/pulls";
 
@@ -55,15 +56,19 @@ export default function App() {
   const { preferences, update: updatePreferences } = usePreferences();
   const overlayOpen = settingsOpen || repoSettingsFor !== null;
   const orchestrating = mode === "orchestration";
-  const canvases = canvasPaths(canvasRepos, { repoPath: repo?.path ?? null, orchestrating });
+  // One canvas per workspace, not per repository: each workspace has its own topology, runs and files.
+  const canvasPath = activeWorktreePath ?? repo?.path ?? null;
+  const canvases = canvasPaths(canvasRepos, { repoPath: canvasPath, orchestrating });
+  // A repository's canvases: its own checkout and each of its workspaces.
+  const canvasesOf = (repoPath: string) => [repoPath, ...(worktrees[repoPath] ?? []).map((item) => item.path)];
 
   // Remember a repository's canvas from the first time it opens.
   useEffect(() => {
     setCanvasRepos((kept) => {
-      const next = canvasPaths(kept, { repoPath: repo?.path ?? null, orchestrating });
+      const next = canvasPaths(kept, { repoPath: canvasPath, orchestrating });
       return next.length === kept.length ? kept : next;
     });
-  }, [repo?.path, orchestrating]);
+  }, [canvasPath, orchestrating]);
 
   const loadWorktrees = useCallback(async (path: string): Promise<WorktreeInfo[]> => {
     try {
@@ -127,7 +132,7 @@ export default function App() {
       await ipc.archiveRepository(path, value);
       if (value && repo?.path === path) setRepo(null);
       // An archived repository leaves the app, and so does its canvas and whatever it was running.
-      if (value) setCanvasRepos((kept) => withoutCanvas(kept, path));
+      if (value) setCanvasRepos((kept) => canvasesOf(path).reduce(withoutCanvas, kept));
       await refreshLists();
     } catch (err) {
       setError(String(err));
@@ -138,7 +143,7 @@ export default function App() {
     try {
       await ipc.forgetRepository(path);
       if (repo?.path === path) setRepo(null);
-      setCanvasRepos((kept) => withoutCanvas(kept, path));
+      setCanvasRepos((kept) => canvasesOf(path).reduce(withoutCanvas, kept));
       await refreshLists();
     } catch (err) {
       setError(String(err));
@@ -196,6 +201,8 @@ export default function App() {
   const finishArchive = async (repoPath: string, archived: WorktreeInfo) => {
     await loadWorktrees(repoPath);
     setActiveWorktreePath((current) => (current === archived.path ? null : current));
+    // The archived workspace's canvas, and any run it was showing, go with it.
+    setCanvasRepos((kept) => withoutCanvas(kept, archived.path));
     endSessions(sessions.filter((item) => isInside(item.cwd, archived.path)).map((item) => item.id));
   };
 
@@ -327,12 +334,18 @@ export default function App() {
               />
             ) : null}
             {canvases.map((path) => {
-              const shown = repo?.path === path && orchestrating && !overlayOpen;
+              const shown = canvasPath === path && orchestrating && !overlayOpen;
               return (
-                // One canvas per repository, mounted for good once opened. Hidden, it keeps its
+                // One canvas per workspace, mounted for good once opened. Hidden, it keeps its
                 // layout and keeps listening to its run, but takes no clicks, focus or shortcuts.
                 <div key={path} className={`absolute inset-0 bg-zinc-950 ${shown ? "" : "view-hidden"}`} inert={!shown} aria-hidden={!shown || undefined}>
-                  <OrchestrationCanvas repoPath={path} active={shown} />
+                  <OrchestrationCanvas
+                    repoPath={path}
+                    active={shown}
+                    shells={sessionsIn(sessions, path)}
+                    onShellStart={startSession}
+                    onShellEnd={(id) => endSessions([id])}
+                  />
                 </div>
               );
             })}

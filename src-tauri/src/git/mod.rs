@@ -30,6 +30,17 @@ pub async fn repo_root(path: &Path) -> AppResult<PathBuf> {
     Ok(root.canonicalize().unwrap_or(root))
 }
 
+/// Resolves a path to the checkout it is in: the main repository, or the linked workspace. Unlike
+/// [`repo_root`], a workspace stays itself, so the graph and a run's files belong to that workspace
+/// and changes made in one workspace never appear in another.
+pub async fn workspace_root(path: &Path) -> AppResult<PathBuf> {
+    let top = cmd::run(path, &["rev-parse", "--show-toplevel"])
+        .await
+        .map_err(|_| AppError::msg(format!("{} is not inside a git repository", path.display())))?;
+    let top = PathBuf::from(top.trim());
+    Ok(top.canonicalize().unwrap_or(top))
+}
+
 /// Ensures `.worktrees/` never shows up as untracked noise in the main checkout.
 /// Uses `info/exclude` so the user's committed `.gitignore` stays untouched.
 pub fn ensure_worktrees_excluded(repo_root: &Path) -> AppResult<()> {
@@ -52,4 +63,31 @@ pub fn ensure_worktrees_excluded(repo_root: &Path) -> AppResult<()> {
     next.push('\n');
     std::fs::write(exclude, next)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn git(dir: &Path, args: &[&str]) {
+        let out = cmd::raw(dir, args).await.unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workspace_resolves_to_itself_and_the_repo_to_the_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]).await;
+        git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]).await;
+        let workspace = tmp.path().join("ws");
+        git(&main, &["worktree", "add", "-q", "-b", "ws", workspace.to_str().unwrap()]).await;
+
+        let main_real = main.canonicalize().unwrap();
+        let ws_real = workspace.canonicalize().unwrap();
+        assert_eq!(workspace_root(&workspace).await.unwrap(), ws_real);
+        assert_eq!(workspace_root(&main).await.unwrap(), main_real);
+        assert_eq!(repo_root(&workspace).await.unwrap(), main_real);
+    }
 }

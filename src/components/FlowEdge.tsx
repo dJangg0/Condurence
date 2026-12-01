@@ -6,6 +6,8 @@ import type { EdgeFlowState } from "../lib/flow";
 export const EdgeFlowContext = createContext<EdgeFlowState>({});
 
 const OUT_COLOR = "#818cf8";
+/** The colour of a selected route, the same indigo as a selected card. */
+const SELECT_COLOR = "#818cf8";
 const BACK_COLOR = "#34d399";
 const DOT_COUNT = 3;
 const DOT_PERIOD_S = 1.2;
@@ -24,9 +26,19 @@ export function FlowEdge(props: EdgeProps) {
   const [path, labelX, labelY] = getBezierPath(props);
   const color = flow === "back" ? BACK_COLOR : OUT_COLOR;
   const moving = flow !== undefined && !prefersReducedMotion();
+  // A selected route is highlighted, unless a message is in flight on it, which has its own colour.
+  const selected = props.selected === true && !flow;
+  const lineStyle = flow
+    ? { ...props.style, stroke: color, strokeWidth: 2.5 }
+    : selected
+      ? { ...props.style, stroke: SELECT_COLOR, strokeWidth: 3 }
+      : props.style;
 
   return (
     <>
+      {selected ? (
+        <path d={path} fill="none" stroke={SELECT_COLOR} strokeWidth={10} strokeOpacity={0.2} pointerEvents="none" aria-hidden />
+      ) : null}
       <BaseEdge
         id={props.id}
         path={path}
@@ -39,7 +51,7 @@ export function FlowEdge(props: EdgeProps) {
         labelBgPadding={props.labelBgPadding}
         labelBgBorderRadius={props.labelBgBorderRadius}
         markerEnd={props.markerEnd}
-        style={flow ? { ...props.style, stroke: color, strokeWidth: 2.5 } : props.style}
+        style={lineStyle}
       />
       {flow ? (
         <path

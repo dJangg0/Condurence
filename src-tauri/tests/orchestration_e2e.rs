@@ -319,7 +319,7 @@ async fn run_scenario(
     }
     let run_id = harness
         .router
-        .start_run(repo.clone(), two_node_graph(max_retries, requires_approval), "ceo".into(), goal.into())
+        .start_run(repo.clone(), two_node_graph(max_retries, requires_approval), "ceo".into(), goal.into(), false)
         .await
         .expect("run should start");
 
@@ -447,7 +447,7 @@ async fn orchestration_end_to_end() {
     let repo = make_repo(base, "abandon");
     let run_id = harness
         .router
-        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "DELEGATE=1 SLOW add a greeting".into())
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "DELEGATE=1 SLOW add a greeting".into(), false)
         .await
         .expect("run should start");
     let sink = harness.sink.clone();
@@ -638,7 +638,7 @@ async fn read_only_agents_cannot_change_their_worktree() {
     }
     let run_id = harness
         .router
-        .start_run(repo.clone(), graph, "ceo".into(), "DELEGATE=1 add a greeting".into())
+        .start_run(repo.clone(), graph, "ceo".into(), "DELEGATE=1 add a greeting".into(), false)
         .await
         .expect("run should start");
 
@@ -672,7 +672,7 @@ async fn planned_tasks_wait_for_their_dependencies() {
     let repo = make_repo(tmp.path(), "planned");
     let run_id = harness
         .router
-        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "PLAN add a greeting".into())
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "PLAN add a greeting".into(), false)
         .await
         .expect("run should start");
 
@@ -721,7 +721,7 @@ async fn delegate_through(
 ) -> (String, Vec<(bool, Value, String)>) {
     let run_id = harness
         .router
-        .start_run(repo.to_path_buf(), graph, "ceo".into(), goal.into())
+        .start_run(repo.to_path_buf(), graph, "ceo".into(), goal.into(), false)
         .await
         .expect("run should start");
     let log = read_root_log(repo, "root").await;
@@ -1155,7 +1155,7 @@ async fn a_stopped_run_resumes_with_its_plan_its_budgets_and_its_accepted_work()
     let repo = make_repo(tmp.path(), "resume");
     let first_run = harness
         .router
-        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "PLAN_STOP add a greeting".into())
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "PLAN_STOP add a greeting".into(), false)
         .await
         .expect("run should start");
 
@@ -1178,7 +1178,7 @@ async fn a_stopped_run_resumes_with_its_plan_its_budgets_and_its_accepted_work()
     // Resume it.
     let second_run = harness
         .router
-        .resume_run(&first_run, repo.clone(), two_node_graph(3, false))
+        .resume_run(&first_run, repo.clone(), two_node_graph(3, false), false)
         .await
         .expect("a stopped run can be resumed");
     assert_ne!(second_run, first_run, "a resume is a new run");
@@ -1188,9 +1188,9 @@ async fn a_stopped_run_resumes_with_its_plan_its_budgets_and_its_accepted_work()
     assert_eq!(db.run(&first_run).unwrap().unwrap().status, "stopped", "the earlier run's record is not rewritten");
 
     // A run can be continued once, and one that is running cannot be continued at all.
-    let again = harness.router.resume_run(&first_run, repo.clone(), two_node_graph(3, false)).await;
+    let again = harness.router.resume_run(&first_run, repo.clone(), two_node_graph(3, false), false).await;
     assert!(again.unwrap_err().to_string().contains("already been resumed"));
-    let live = harness.router.resume_run(&second_run, repo.clone(), two_node_graph(3, false)).await;
+    let live = harness.router.resume_run(&second_run, repo.clone(), two_node_graph(3, false), false).await;
     assert!(live.unwrap_err().to_string().contains("interrupted or stopped"));
 
     let resumed_log = repo.join("resumed-log.json");
@@ -1244,18 +1244,18 @@ async fn only_a_run_that_can_carry_its_work_forward_is_resumed() {
     let harness = build_harness(db.clone(), &provider);
     let repo = make_repo(tmp.path(), "resume-refused");
 
-    let missing = harness.router.resume_run("no-such-run", repo.clone(), two_node_graph(3, false)).await;
+    let missing = harness.router.resume_run("no-such-run", repo.clone(), two_node_graph(3, false), false).await;
     assert!(missing.unwrap_err().to_string().contains("does not exist"));
 
     // A run that finished on its own is over for good.
     let finished = run_scenario(&harness, tmp.path(), "resume-finished", "DELEGATE=1 add a greeting", 3, false, None, None).await;
-    let refused = harness.router.resume_run(&finished.run_id, finished.repo.clone(), two_node_graph(3, false)).await;
+    let refused = harness.router.resume_run(&finished.run_id, finished.repo.clone(), two_node_graph(3, false), false).await;
     assert!(refused.unwrap_err().to_string().contains("interrupted or stopped"));
 
     // A run of another repository cannot be continued from this one.
     db.insert_run("elsewhere", "/some/other/repo", "ceo", "goal", 1).unwrap();
     db.close_interrupted_runs(2).unwrap();
-    let other = harness.router.resume_run("elsewhere", repo.clone(), two_node_graph(3, false)).await;
+    let other = harness.router.resume_run("elsewhere", repo.clone(), two_node_graph(3, false), false).await;
     assert!(other.unwrap_err().to_string().contains("another repository"));
 
     // Work that was merged onto a branch that is now gone cannot be carried over, and saying so beats
@@ -1263,7 +1263,7 @@ async fn only_a_run_that_can_carry_its_work_forward_is_resumed() {
     db.insert_run("lost-work", &repo.to_string_lossy(), "ceo", "goal", 3).unwrap();
     db.insert_event("lost-work", Some("senior-dev"), "merge", &json!({ "task": "a", "state": "merged", "branch": "x", "into": "oc/lost-wor/integration" }), 4).unwrap();
     db.close_interrupted_runs(5).unwrap();
-    let lost = harness.router.resume_run("lost-work", repo.clone(), two_node_graph(3, false)).await;
+    let lost = harness.router.resume_run("lost-work", repo.clone(), two_node_graph(3, false), false).await;
     let message = lost.unwrap_err().to_string();
     assert!(message.contains("no longer exists") && message.contains("oc/lost-wor/integration"), "{message}");
     assert!(
@@ -1285,7 +1285,7 @@ async fn an_attempt_whose_caller_went_away_is_given_back() {
     let repo = make_repo(tmp.path(), "caller-gone");
     let run_id = harness
         .router
-        .start_run(repo.clone(), verifying_graph(0), "ceo".into(), "DELEGATE=1 VERIFYHANG add a greeting".into())
+        .start_run(repo.clone(), verifying_graph(0), "ceo".into(), "DELEGATE=1 VERIFYHANG add a greeting".into(), false)
         .await
         .expect("run should start");
 
@@ -1729,6 +1729,7 @@ async fn live_eval_fixes_a_seeded_bug() {
             graph,
             "ceo".into(),
             "The check in test.js fails because add() in add.js subtracts. Fix add() so that `node test.js` prints ok. Delegate the fix to the Senior Developer with task_id fix-add, and stop once it is accepted.".into(),
+            false,
         )
         .await
         .expect("run should start");

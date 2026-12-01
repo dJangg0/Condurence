@@ -1,6 +1,8 @@
-import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { useEffect } from "react";
+import { Handle, Position, useNodeConnections, useUpdateNodeInternals, type NodeProps } from "@xyflow/react";
 import { PROVIDER_LABELS, type NodeStatus } from "../types/orchestration";
 import type { AgentFlowNode } from "../lib/graph";
+import { portLeft, portsToDraw } from "../lib/ports";
 import { ProviderIcon } from "./ProviderIcon";
 import { PROVIDER_ACCENT } from "./providerLogos";
 
@@ -14,8 +16,20 @@ const STATUS: Record<NodeStatus, { dot: string; label: string }> = {
 const HANDLE_STYLE = { background: "#a1a1aa", width: 8, height: 8, border: "2px solid #18181b" };
 
 /** Railway-style service card: provider accent rail, role, live status and routing mode. */
-export function AgentNode({ data, selected }: NodeProps<AgentFlowNode>) {
+export function AgentNode({ id, data, selected }: NodeProps<AgentFlowNode>) {
   const status = STATUS[data.status];
+  // One port per route on each side, plus a spare, so the card grows with its routes.
+  const routesOut = useNodeConnections({ handleType: "source" });
+  const routesIn = useNodeConnections({ handleType: "target" });
+  const outPorts = portsToDraw(routesOut.map((route) => route.sourceHandle), "out");
+  const inPorts = portsToDraw(routesIn.map((route) => route.targetHandle), "in");
+  // React Flow measures a node's ports when it appears or resizes. A port drawn later (the spare after a
+  // new route) is otherwise unmeasured, so a drag from it connects to nothing. Re-measure when the ports change.
+  const updateNodeInternals = useUpdateNodeInternals();
+  const portKey = `${inPorts.join(",")}|${outPorts.join(",")}`;
+  useEffect(() => {
+    updateNodeInternals(id);
+  }, [id, portKey, updateNodeInternals]);
   return (
     <div
       className={`w-60 rounded-lg border bg-zinc-900 shadow-lg shadow-black/40 transition-colors ${
@@ -30,7 +44,15 @@ export function AgentNode({ data, selected }: NodeProps<AgentFlowNode>) {
                 : "border-zinc-700 hover:border-zinc-500"
       }`}
     >
-      <Handle type="target" position={Position.Top} style={HANDLE_STYLE} />
+      {inPorts.map((port, index) => (
+        <Handle
+          key={port}
+          id={port}
+          type="target"
+          position={Position.Top}
+          style={{ ...HANDLE_STYLE, left: portLeft(index, inPorts.length) }}
+        />
+      ))}
       <div className="flex">
         <div className={`w-1.5 shrink-0 rounded-l-lg ${PROVIDER_ACCENT[data.provider]}`} aria-hidden />
         <div className="min-w-0 flex-1 p-3">
@@ -58,7 +80,15 @@ export function AgentNode({ data, selected }: NodeProps<AgentFlowNode>) {
           </div>
         </div>
       </div>
-      <Handle type="source" position={Position.Bottom} style={HANDLE_STYLE} />
+      {outPorts.map((port, index) => (
+        <Handle
+          key={port}
+          id={port}
+          type="source"
+          position={Position.Bottom}
+          style={{ ...HANDLE_STYLE, left: portLeft(index, outPorts.length) }}
+        />
+      ))}
     </div>
   );
 }
