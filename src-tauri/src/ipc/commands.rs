@@ -179,11 +179,11 @@ pub async fn read_worktree_file(worktree_path: String, path: String) -> AppResul
     git::files::read_file(Path::new(&worktree_path), &path).await
 }
 
-/// Saves a `.env` file of a workspace. Every other path is refused: the files view is read-only apart
-/// from these, which a person types secrets into by hand.
+/// Saves a file of a workspace: any file the All files tab lists, or a `.env` file. Paths outside the
+/// workspace and `.git` are refused.
 #[tauri::command]
-pub async fn write_worktree_env_file(worktree_path: String, path: String, content: String) -> AppResult<()> {
-    git::files::write_env_file(Path::new(&worktree_path), &path, content).await
+pub async fn write_worktree_file(worktree_path: String, path: String, content: String, expected_modified: Option<u64>) -> AppResult<u64> {
+    git::files::write_file(Path::new(&worktree_path), &path, content, expected_modified).await
 }
 
 /// Starts the debounced watcher for a worktree and returns its workspace id.

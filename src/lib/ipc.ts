@@ -85,9 +85,9 @@ export const ipc = {
   listWorktreeFiles: (worktreePath: string) => invoke<FileListing>("list_worktree_files", { worktreePath }),
   readWorktreeFile: (worktreePath: string, path: string) =>
     invoke<FileContent>("read_worktree_file", { worktreePath, path }),
-  /** Saves a `.env` file. The backend refuses every other path: the files view is read-only. */
-  writeWorktreeEnvFile: (worktreePath: string, path: string, content: string) =>
-    invoke<void>("write_worktree_env_file", { worktreePath, path, content }),
+  /** Saves a file of the workspace: any listed file, or a `.env` file. */
+  writeWorktreeFile: (worktreePath: string, path: string, content: string, expectedModified: number | null) =>
+    invoke<number>("write_worktree_file", { worktreePath, path, content, expectedModified }),
   startReview: (sessionId: string, worktreePath: string, base: string, agent: string, context: ReviewContextPayload) =>
     invoke<void>("start_review", { sessionId, worktreePath, base, agent, context }),
   watchWorkspace: (worktreePath: string) => invoke<string>("watch_workspace", { worktreePath }),

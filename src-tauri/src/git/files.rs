@@ -3,8 +3,8 @@
 //!
 //! Git decides what can be seen. A file that git ignores, such as build output, is neither listed nor
 //! readable, and a symlink that leads outside the workspace is refused. The one exception is a `.env`
-//! file: it is listed and readable even when git ignores it, and it is the only kind of file the app
-//! writes, so secrets can be typed in by hand. Every other file here is read-only. The UI never
+//! file: it is listed and readable even when git ignores it, so secrets can be typed in by hand. A person
+//! can edit any listed file, and a `.env` file can also be created; nothing outside the listing is written. The UI never
 //! hands over a path it did not get from the listing, but the check is made here as well, because
 //! the command is reachable from the webview.
 
@@ -44,6 +44,16 @@ pub struct FileContent {
     pub truncated: bool,
     /// Size on disk in bytes.
     pub size: u64,
+    /// Last modification, in milliseconds since the epoch. A save hands it back so a file that changed
+    /// since it was read is not overwritten.
+    pub modified: u64,
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// The files of the workspace as they are now: tracked files that still exist, plus untracked files
@@ -97,19 +107,7 @@ pub fn is_env_file(relative: &str) -> bool {
 pub async fn read_file(worktree: &Path, relative: &str) -> AppResult<FileContent> {
     let relative = checked_relative(relative)?;
     // Git has the last word on whether the file is part of the workspace: an ignored path is not.
-    // A `.env` file is readable even when git ignores it, so it can be edited. It is still checked to
-    // be inside the workspace below.
-    if !is_env_file(relative) {
-        let pathspec = format!(":(literal){relative}");
-        let listed = cmd::run(
-            worktree,
-            &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", &pathspec],
-        )
-        .await?;
-        if listed.split('\0').all(|entry| entry != relative) {
-            return Err(AppError::msg(format!("{relative} is not a file of this workspace")));
-        }
-    }
+    ensure_listed(worktree, relative).await?;
 
     let root = worktree.to_path_buf();
     let relative = relative.to_string();
@@ -118,24 +116,40 @@ pub async fn read_file(worktree: &Path, relative: &str) -> AppResult<FileContent
         .map_err(|e| AppError::msg(format!("reading the file failed: {e}")))?
 }
 
-/// Writes a `.env` file in the workspace, creating it when it does not exist. Any other path is refused,
-/// so the app cannot be used to change source files. The path must stay inside the workspace once
-/// symlinks are resolved, and a new file is readable by its owner only.
-pub async fn write_env_file(worktree: &Path, relative: &str, content: String) -> AppResult<()> {
-    let relative = checked_relative(relative)?.to_string();
-    if !is_env_file(&relative) {
-        return Err(AppError::msg(format!("{relative} is read-only: only .env files can be edited here")));
+/// Fails unless the path is a file of the workspace as the listing shows it. A `.env` file always counts,
+/// even when git ignores it, so it can be edited. Git has the last word on the rest: an ignored path is not.
+async fn ensure_listed(worktree: &Path, relative: &str) -> AppResult<()> {
+    if is_env_file(relative) {
+        return Ok(());
     }
+    let pathspec = format!(":(literal){relative}");
+    let listed = cmd::run(worktree, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", &pathspec]).await?;
+    if listed.split('\0').all(|entry| entry != relative) {
+        return Err(AppError::msg(format!("{relative} is not a file of this workspace")));
+    }
+    Ok(())
+}
+
+/// Writes a file of the workspace: any file the listing shows, or a `.env` file, which is created when it
+/// does not exist. Paths outside the workspace and `.git` are refused, links that lead out are not written
+/// through, and a new file is readable by its owner only.
+///
+/// `expected_modified` is the `modified` of the content the edit started from. When the file exists and has
+/// changed since, nothing is written, so an agent's edit is not overwritten. It is `None` for a new file.
+/// Returns the new modification time.
+pub async fn write_file(worktree: &Path, relative: &str, content: String, expected_modified: Option<u64>) -> AppResult<u64> {
+    let relative = checked_relative(relative)?.to_string();
+    ensure_listed(worktree, &relative).await?;
     if content.len() as u64 > MAX_FILE_BYTES {
         return Err(AppError::msg(format!("{relative} is larger than the {} KB the editor saves", MAX_FILE_BYTES / 1024)));
     }
     let root = worktree.to_path_buf();
-    tokio::task::spawn_blocking(move || write_env_inside(&root, &relative, &content))
+    tokio::task::spawn_blocking(move || write_inside(&root, &relative, &content, expected_modified))
         .await
         .map_err(|e| AppError::msg(format!("saving the file failed: {e}")))?
 }
 
-fn write_env_inside(root: &Path, relative: &str, content: &str) -> AppResult<()> {
+fn write_inside(root: &Path, relative: &str, content: &str, expected_modified: Option<u64>) -> AppResult<u64> {
     use std::io::Write;
     let canonical_root = root.canonicalize()?;
     let target = canonical_root.join(relative);
@@ -153,6 +167,10 @@ fn write_env_inside(root: &Path, relative: &str, content: &str) -> AppResult<()>
         if meta.is_dir() {
             return Err(AppError::msg(format!("{relative} is not a file")));
         }
+        let meta_now = std::fs::metadata(&target)?;
+        if expected_modified.is_some_and(|expected| expected != modified_ms(&meta_now)) {
+            return Err(AppError::msg(format!("{relative} changed on disk since it was opened. Reload it before saving.")));
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -161,8 +179,9 @@ fn write_env_inside(root: &Path, relative: &str, content: &str) -> AppResult<()>
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&target)?.write_all(content.as_bytes())?;
-    Ok(())
+    let mut file = options.open(&target)?;
+    file.write_all(content.as_bytes())?;
+    Ok(modified_ms(&file.metadata()?))
 }
 
 /// A workspace-relative path with no way out: not empty, not absolute, no `..`, not inside `.git`.
@@ -198,13 +217,17 @@ fn read_inside(root: &Path, relative: &str) -> AppResult<FileContent> {
     let size = meta.len();
     let mut bytes = Vec::new();
     std::fs::File::open(&target)?.take(MAX_FILE_BYTES).read_to_end(&mut bytes)?;
-    let binary = bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0);
+    // Bytes that are not valid UTF-8 would be rewritten by a save, so such a file is shown as binary.
+    // A file cut at the size limit may end mid-character, which is fine because it is not editable.
+    let binary = bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0)
+        || (size <= MAX_FILE_BYTES && std::str::from_utf8(&bytes).is_err());
     Ok(FileContent {
         path: relative.to_string(),
         content: if binary { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() },
         binary,
         truncated: size > MAX_FILE_BYTES,
         size,
+        modified: modified_ms(&meta),
     })
 }
 
@@ -246,18 +269,46 @@ mod tests {
         }
     }
 
+    async fn git(dir: &Path, args: &[&str]) {
+        let out = cmd::raw(dir, args).await.unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
     #[tokio::test]
-    async fn an_env_file_is_written_and_nothing_else_is() {
+    async fn any_listed_file_and_an_env_file_can_be_written_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q"]).await;
+        std::fs::write(tmp.path().join(".gitignore"), "dist/\n.env\n").unwrap();
         std::fs::write(tmp.path().join("app.ts"), "a").unwrap();
-        write_env_file(tmp.path(), ".env", "TOKEN=1\n".into()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(tmp.path().join(".env")).unwrap(), "TOKEN=1\n");
-        write_env_file(tmp.path(), ".env", "TOKEN=2\n".into()).await.unwrap();
+        std::fs::create_dir(tmp.path().join("dist")).unwrap();
+        std::fs::write(tmp.path().join("dist/out.js"), "o").unwrap();
+
+        write_file(tmp.path(), "app.ts", "b".into(), None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("app.ts")).unwrap(), "b");
+        write_file(tmp.path(), ".env", "TOKEN=1\n".into(), None).await.unwrap();
+        write_file(tmp.path(), ".env", "TOKEN=2\n".into(), None).await.unwrap();
         assert_eq!(std::fs::read_to_string(tmp.path().join(".env")).unwrap(), "TOKEN=2\n");
-        for bad in ["app.ts", "../.env", "/tmp/.env", ".git/.env", "missing/.env"] {
-            assert!(write_env_file(tmp.path(), bad, "x".into()).await.is_err(), "{bad} should be refused");
+        for bad in ["../x", "/tmp/x", ".git/config", "dist/out.js", "new.ts", "missing/.env"] {
+            assert!(write_file(tmp.path(), bad, "x".into(), None).await.is_err(), "{bad} should be refused");
         }
-        assert_eq!(std::fs::read_to_string(tmp.path().join("app.ts")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("dist/out.js")).unwrap(), "o");
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_since_it_was_read_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q"]).await;
+        std::fs::write(tmp.path().join("app.ts"), "a").unwrap();
+        let opened = read_inside(tmp.path(), "app.ts").unwrap();
+        // Another writer saves in between, a moment later than the read.
+        std::fs::write(tmp.path().join("app.ts"), "theirs").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(tmp.path().join("app.ts")).unwrap().set_modified(later).unwrap();
+        assert!(write_file(tmp.path(), "app.ts", "mine".into(), Some(opened.modified)).await.is_err());
+        assert_eq!(std::fs::read_to_string(tmp.path().join("app.ts")).unwrap(), "theirs");
+        let current = read_inside(tmp.path(), "app.ts").unwrap();
+        write_file(tmp.path(), "app.ts", "mine".into(), Some(current.modified)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("app.ts")).unwrap(), "mine");
     }
 
     #[cfg(unix)]
@@ -268,7 +319,7 @@ mod tests {
         let victim = outside.path().join("victim");
         std::fs::write(&victim, "keep").unwrap();
         std::os::unix::fs::symlink(&victim, tmp.path().join(".env")).unwrap();
-        assert!(write_env_file(tmp.path(), ".env", "x".into()).await.is_err());
+        assert!(write_file(tmp.path(), ".env", "x".into(), None).await.is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 }

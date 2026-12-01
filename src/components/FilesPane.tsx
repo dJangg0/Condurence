@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ipc } from "../lib/ipc";
-import { isEnvFile } from "../lib/envFile";
 import { ancestorDirs, baseName, dirsHolding, matchFiles, treeRows } from "../lib/fileTree";
 import { STATUS_BADGE } from "./DiffViewer";
 import { ChevronDownIcon, ChevronRightIcon, FileIcon, FolderIcon, SearchIcon } from "./icons";
@@ -18,8 +17,7 @@ type Props = {
 /**
  * Every file of a workspace, as a tree with a search box and a viewer. What it shows is what git
  * lists for the workspace: tracked files and untracked ones that are not ignored, plus `.env` files even
- * when git ignores them. Everything is read-only except the `.env` files, which can be edited so secrets
- * can be typed in by hand.
+ * when git ignores them. Any text file can be edited and saved, so secrets can be typed into `.env` by hand.
  */
 export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props) {
   const [listing, setListing] = useState<FileListing | null>(null);
@@ -31,8 +29,10 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
   const [contentError, setContentError] = useState<string | null>(null);
   // Answers that arrive after the user moved on are dropped.
   const generation = useRef(0);
-  // The text being typed into a `.env` file, or null while the open file is not being edited.
+  // The text being typed into the open file, or null while the open file is not being edited.
   const [draft, setDraft] = useState<string | null>(null);
+  // The `modified` of the file when typing began. A save is refused if the file changed after that.
+  const draftBase = useRef<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -105,15 +105,15 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
     });
 
   const dirty = draft !== null && content !== null && draft !== content.content;
-  const editable = selected !== null && isEnvFile(selected) && content !== null && !content.binary && !content.truncated;
+  const editable = selected !== null && content !== null && !content.binary && !content.truncated;
 
   const save = async () => {
     if (!selected || draft === null) return;
     setSaving(true);
     setSaveError(null);
     try {
-      await ipc.writeWorktreeEnvFile(worktreePath, selected, draft);
-      setContent((current) => (current ? { ...current, content: draft, size: new TextEncoder().encode(draft).length } : current));
+      const modified = await ipc.writeWorktreeFile(worktreePath, selected, draft, draftBase.current);
+      setContent((current) => (current ? { ...current, content: draft, size: new TextEncoder().encode(draft).length, modified } : current));
       setDraft(null);
     } catch (reason) {
       setSaveError(String(reason));
@@ -241,7 +241,10 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
                 <textarea
                   aria-label={`Edit ${selected}`}
                   value={draft ?? content?.content ?? ""}
-                  onChange={(event) => setDraft(event.target.value)}
+                  onChange={(event) => {
+                    if (draft === null) draftBase.current = content?.modified ?? null;
+                    setDraft(event.target.value);
+                  }}
                   spellCheck={false}
                   autoComplete="off"
                   autoCapitalize="off"
@@ -253,7 +256,7 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
             </div>
           </>
         ) : (
-          <div className="p-6 text-sm text-zinc-500">Select a file to read it. Files are read-only, except .env files, which you can edit.</div>
+          <div className="p-6 text-sm text-zinc-500">Select a file to read or edit it.</div>
         )}
       </div>
     </div>

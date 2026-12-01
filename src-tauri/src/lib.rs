@@ -94,7 +94,7 @@ pub fn run() {
             ipc::commands::get_branch_diff,
             ipc::commands::list_worktree_files,
             ipc::commands::read_worktree_file,
-            ipc::commands::write_worktree_env_file,
+            ipc::commands::write_worktree_file,
             ipc::commands::start_review,
             ipc::commands::get_repo_git_settings,
             ipc::commands::save_repo_git_settings,

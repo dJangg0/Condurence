@@ -260,6 +260,8 @@ export type FileContent = {
   binary: boolean;
   truncated: boolean;
   size: number;
+  /** Last modification in ms since the epoch; handed back on save to detect a concurrent change. */
+  modified: number;
 };
 
 /** What archiving a workspace would discard and keep. Mirrors `workspaces::ArchivePreview`. */
