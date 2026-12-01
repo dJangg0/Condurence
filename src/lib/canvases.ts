@@ -1,8 +1,8 @@
 /**
- * Which repositories keep an orchestration canvas mounted. A canvas holds its run's progress, the
+ * Which checkouts (a repository's own, or one of its workspaces) keep an orchestration canvas mounted. A canvas holds its run's progress, the
  * goal being typed and unsaved topology edits as component state, so it must outlive the view
  * being switched away from. It is created the first time Agent Orchestration opens for a
- * repository, and kept, hidden, until the repository is archived or removed.
+ * checkout, and kept, hidden, until its workspace or repository is archived or removed.
  */
 export function canvasPaths(
   kept: readonly string[],

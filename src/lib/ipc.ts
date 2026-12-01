@@ -25,6 +25,7 @@ import type { ProviderAuth } from "../types/providers";
 import type { GitHubAccount, GitHubRepoConnection, GitHubRepoSummary } from "../types/github";
 import type { BranchPull, PullRequestStatus, SyncOutcome } from "../types/pulls";
 import type { ReviewContextPayload } from "./review";
+import type { Role, RoleInfo, RoleList } from "./roles";
 
 /** Typed wrappers over the Tauri command surface (HANDOFF §6.4). */
 export const ipc = {
@@ -46,6 +47,10 @@ export const ipc = {
   archiveRepository: (path: string, archived: boolean) => invoke<void>("archive_repository", { path, archived }),
   forgetRepository: (path: string) => invoke<void>("forget_repository", { path }),
   loadGraph: (repoPath: string) => invoke<OrchestrationGraph>("load_graph", { repoPath }),
+  /** The built-in roles, the app's own and this workspace's pinned ones (`.orchestrator/roles/`), each with what is wrong with it. */
+  listRoles: (repoPath: string) => invoke<RoleList>("list_roles", { repoPath }),
+  /** Saves a new role in the app's own folder (`~/.condurence/roles/<id>.md`), so every workspace has it. An id that is already a role is refused. */
+  saveRole: (repoPath: string, role: Role) => invoke<RoleInfo>("save_role", { repoPath, role }),
   saveGraph: (repoPath: string, graph: OrchestrationGraph) => invoke<void>("save_graph", { repoPath, graph }),
 
   listWorktrees: (repoPath: string) => invoke<WorktreeInfo[]>("list_worktrees", { repoPath }),
@@ -80,6 +85,9 @@ export const ipc = {
   listWorktreeFiles: (worktreePath: string) => invoke<FileListing>("list_worktree_files", { worktreePath }),
   readWorktreeFile: (worktreePath: string, path: string) =>
     invoke<FileContent>("read_worktree_file", { worktreePath, path }),
+  /** Saves a file of the workspace: any listed file, or a `.env` file. */
+  writeWorktreeFile: (worktreePath: string, path: string, content: string, expectedModified: number | null) =>
+    invoke<number>("write_worktree_file", { worktreePath, path, content, expectedModified }),
   startReview: (sessionId: string, worktreePath: string, base: string, agent: string, context: ReviewContextPayload) =>
     invoke<void>("start_review", { sessionId, worktreePath, base, agent, context }),
   watchWorkspace: (worktreePath: string) => invoke<string>("watch_workspace", { worktreePath }),
@@ -93,11 +101,13 @@ export const ipc = {
   killAgentPty: (sessionId: string) => invoke<void>("kill_agent_pty", { sessionId }),
   getPtyHistory: (sessionId: string) => invoke<string>("get_pty_history", { sessionId }),
 
-  startOrchestrationRun: (repoPath: string, rootNodeId: string, userGoal: string) =>
-    invoke<string>("start_orchestration_run", { repoPath, rootNodeId, userGoal }),
+  /** `unattended`: delegated agents run commands without permission prompts, for development. */
+  startOrchestrationRun: (repoPath: string, rootNodeId: string, userGoal: string, unattended = false) =>
+    invoke<string>("start_orchestration_run", { repoPath, rootNodeId, userGoal, unattended }),
   stopOrchestrationRun: (runId: string) => invoke<void>("stop_orchestration_run", { runId }),
   /** Continues an interrupted or stopped run as a new run, and returns the new run's id. */
-  resumeOrchestrationRun: (runId: string) => invoke<string>("resume_orchestration_run", { runId }),
+  resumeOrchestrationRun: (runId: string, unattended = false) =>
+    invoke<string>("resume_orchestration_run", { runId, unattended }),
   resolveApprovalGate: (runId: string, edgeId: string, approved: boolean) =>
     invoke<void>("resolve_approval_gate", { runId, edgeId, approved }),
   listRunEvents: (runId: string, limit?: number) => invoke<RunEvent[]>("list_run_events", { runId, limit: limit ?? null }),

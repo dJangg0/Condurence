@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   EFFORT_LEVELS,
   PROVIDERS,
@@ -12,6 +12,9 @@ import {
   type WorktreeMode,
 } from "../types/orchestration";
 import { ModelPicker } from "./ModelPicker";
+import { RoleForm } from "./RoleForm";
+import { applyRole, followsRole, NO_ROLE, type Role, type RoleInfo } from "../lib/roles";
+import { enforcementNote } from "../lib/enforcement";
 import {
   DEFAULT_SILENCE_TIMEOUT_SEC,
   MAX_RETRIES_LIMIT,
@@ -48,12 +51,37 @@ export function NodeInspector({
   node,
   onChange,
   onDelete,
+  roles = [],
+  brokenRoles = [],
+  onCreateRole,
 }: {
   node: AgentFlowNode;
   onChange: (patch: Partial<AgentFlowNode["data"]>) => void;
   onDelete: () => void;
+  /** The roles to pick from: built in, the app's own and this workspace's pinned ones. */
+  roles?: RoleInfo[];
+  /** Role files that could not be read, each with the reason. */
+  brokenRoles?: string[];
+  /** Saves a new role in the app's roles folder. Rejects with the reason when it cannot. */
+  onCreateRole?: (role: Role) => Promise<RoleInfo>;
 }) {
   const data = node.data;
+  const [creating, setCreating] = useState(false);
+  const roleId = data.roleId ?? NO_ROLE;
+  const current = roles.find((role) => role.id === roleId);
+  // A role the agent names that is no longer there, such as a deleted file. Run start refuses it.
+  const missing = roleId !== NO_ROLE && !current;
+  // The settings a role sets are the role's while the agent follows it. Custom unlocks them.
+  const locked = followsRole(data);
+  const lockHint = locked ? "Set by the role. Choose Custom to change it." : undefined;
+  const choose = (id: string) => {
+    if (id === NO_ROLE) {
+      onChange({ roleId: "" });
+      return;
+    }
+    const role = roles.find((candidate) => candidate.id === id);
+    if (role) onChange(applyRole(data, role, current));
+  };
   return (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-2">
@@ -73,14 +101,72 @@ export function NodeInspector({
       <Field label="Name">
         <input className={FIELD} value={data.name} onChange={(e) => onChange({ name: e.target.value })} />
       </Field>
-      <Field label="Role mandate">
-        <input
-          className={FIELD}
-          value={data.role}
-          placeholder="e.g. Senior Developer"
-          onChange={(e) => onChange({ role: e.target.value })}
-        />
+      <Field
+        label="Role"
+        hint="A role sets the mandate, skills, context, access and isolation. It never sets the provider or model, so any provider can take any role."
+      >
+        <select className={FIELD} value={roleId} onChange={(e) => choose(e.target.value)}>
+          <option value={NO_ROLE}>Custom (set the fields yourself)</option>
+          {roles.map((role) => (
+            <option key={role.id} value={role.id}>
+              {role.name}
+              {role.summary ? ` · ${role.summary}` : ""}
+            </option>
+          ))}
+          {missing ? <option value={roleId}>{roleId} (missing)</option> : null}
+        </select>
       </Field>
+      {missing ? (
+        <div role="alert" className="text-[11px] text-red-300">
+          Role "{roleId}" does not exist, so a run would refuse to start. Add .orchestrator/roles/{roleId}.md or choose another role.
+        </div>
+      ) : null}
+      {current && (current.problems.length > 0 || current.warnings.length > 0) ? (
+        <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+          {current.problems.map((problem) => (
+            <li key={problem} className="text-red-300">
+              {problem}
+            </li>
+          ))}
+          {current.warnings.map((warning) => (
+            <li key={warning} className="text-amber-300">
+              {warning}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {brokenRoles.length > 0 ? (
+        <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-300">
+          {brokenRoles.map((problem) => (
+            <li key={problem}>Role file not used. {problem}</li>
+          ))}
+        </ul>
+      ) : null}
+      {creating && onCreateRole ? (
+        <RoleForm
+          existingIds={roles.map((role) => role.id)}
+          onCancel={() => setCreating(false)}
+          onCreate={async (role) => {
+            const saved = await onCreateRole(role);
+            onChange(applyRole(data, saved, current));
+            setCreating(false);
+          }}
+        />
+      ) : onCreateRole ? (
+        <button type="button" onClick={() => setCreating(true)} className="text-xs text-indigo-300 hover:text-indigo-200">
+          + New role…
+        </button>
+      ) : null}
+      {locked ? null : (
+        <Field label="Role label" hint="Shown on the card, such as Senior Developer.">
+          <input
+            className={FIELD}
+            value={data.role}
+            placeholder="e.g. Senior Developer"
+            onChange={(e) => onChange({ role: e.target.value })}
+          />
+        </Field>
+      )}
 
       <div className="grid grid-cols-2 gap-3">
         <Field label="Provider">
@@ -121,9 +207,10 @@ export function NodeInspector({
         </select>
       </Field>
 
-      <Field label="Worktree isolation" hint="Shared reuses the upstream worktree (live edits). Isolated gets a child branch.">
+      <Field label="Worktree isolation" hint={lockHint ?? "Shared reuses the upstream worktree (live edits). Isolated gets a child branch."}>
         <select
           className={FIELD}
+          disabled={locked}
           value={data.worktreeMode}
           onChange={(e) => onChange({ worktreeMode: e.target.value as WorktreeMode })}
         >
@@ -132,34 +219,48 @@ export function NodeInspector({
         </select>
       </Field>
 
-      <Field label="Access" hint="Read-only agents cannot edit. Their worktree is checked after every run, and a change fails the attempt.">
+      <Field
+        label="Access"
+        hint={
+          lockHint ??
+          "Read-only agents cannot edit or run commands. Run checks agents run commands (installs, tests, end-to-end) without a prompt but may not edit tracked files. Either way the worktree is checked after every run, and a change fails the attempt."
+        }
+      >
         <select
           className={FIELD}
+          disabled={locked}
           value={data.access}
           onChange={(e) => onChange({ access: e.target.value as AccessLevel })}
         >
           <option value="read-write">Read and write</option>
+          <option value="verify">Run checks, no edits (debugger, QA)</option>
           <option value="read-only">Read only (reviewers, planners)</option>
         </select>
+        {enforcementNote(data.provider, data.access) ? (
+          <span className="block text-[11px] leading-snug text-zinc-400">{enforcementNote(data.provider, data.access)}</span>
+        ) : null}
       </Field>
 
-      <Field label="Skills" hint="Comma-separated. Resolved from .orchestrator/skills/<name>.md.">
+      <Field label="Skills" hint={lockHint ?? "Comma-separated. Resolved from .orchestrator/skills/<name>.md."}>
         <input
           className={FIELD}
+          disabled={locked}
           value={listToText(data.skills)}
           onChange={(e) => onChange({ skills: textToList(e.target.value) })}
         />
       </Field>
-      <Field label="Context paths" hint="Comma-separated repo paths, e.g. AGENTS.md, src/">
+      <Field label="Context paths" hint={lockHint ?? "Comma-separated repo paths, e.g. AGENTS.md, src/"}>
         <input
           className={FIELD}
+          disabled={locked}
           value={listToText(data.contextPaths)}
           onChange={(e) => onChange({ contextPaths: textToList(e.target.value) })}
         />
       </Field>
-      <Field label="System prompt">
+      <Field label="Mandate" hint={lockHint}>
         <textarea
           className={`${FIELD} min-h-24 font-mono text-xs`}
+          disabled={locked}
           value={data.systemPrompt}
           onChange={(e) => onChange({ systemPrompt: e.target.value })}
         />

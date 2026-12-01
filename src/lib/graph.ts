@@ -1,4 +1,4 @@
-import type { Edge, Node } from "@xyflow/react";
+import type { Connection, Edge, Node } from "@xyflow/react";
 import {
   EFFORT_LEVELS,
   RELATION_LABELS,
@@ -7,6 +7,7 @@ import {
   type RoutingEdgeData,
   type WorktreeMode,
 } from "../types/orchestration";
+import { portId, type PortSide } from "./ports";
 
 export type AgentFlowNode = Node<AgentNodeData, "agentNode">;
 export type RoutingFlowEdge = Edge<RoutingEdgeData>;
@@ -58,6 +59,14 @@ export function edgePresentation(data: RoutingEdgeData): Partial<RoutingFlowEdge
 }
 
 export function toFlow(graph: OrchestrationGraph): { nodes: AgentFlowNode[]; edges: RoutingFlowEdge[] } {
+  // Ports are numbered per node in the order its routes appear in the file. They are not saved (see ports.ts).
+  const outgoing = new Map<string, number>();
+  const incoming = new Map<string, number>();
+  const next = (counts: Map<string, number>, node: string, side: PortSide): string => {
+    const index = counts.get(node) ?? 0;
+    counts.set(node, index + 1);
+    return portId(side, index);
+  };
   return {
     nodes: graph.nodes.map((node) => ({
       id: node.id,
@@ -69,10 +78,18 @@ export function toFlow(graph: OrchestrationGraph): { nodes: AgentFlowNode[]; edg
       id: edge.id,
       source: edge.source,
       target: edge.target,
+      sourceHandle: next(outgoing, edge.source, "out"),
+      targetHandle: next(incoming, edge.target, "in"),
       data: edge.data,
       ...edgePresentation(edge.data),
     })),
   };
+}
+
+function withoutEmptyRole(data: AgentNodeData): AgentNodeData {
+  if (data.roleId) return data;
+  const { roleId: _unused, ...rest } = data;
+  return rest;
 }
 
 /** Builds the persisted shape. Runtime status is dropped so saves stay deterministic. */
@@ -88,7 +105,8 @@ export function fromFlow(
       id: node.id,
       type: "agentNode",
       position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
-      data: { ...node.data, status: "idle" },
+      // An empty role is left out, as the backend leaves it out, so choosing Custom does not make the file differ.
+      data: withoutEmptyRole({ ...node.data, status: "idle" }),
     })),
     edges: edges.map((edge) => ({
       id: edge.id,
@@ -169,5 +187,20 @@ export function rootCandidates(nodes: AgentFlowNode[], edges: RoutingFlowEdge[])
 export function hasDuplicateEdge(edges: RoutingFlowEdge[], source: string, target: string, relation: string): boolean {
   return edges.some(
     (edge) => edge.source === source && edge.target === target && edge.data?.relationType === relation,
+  );
+}
+
+/**
+ * Moves one end of an existing route to the port a drag ended on. The route keeps its id, relation and
+ * settings. Returns the same array when the move is refused: no port, a self-loop, or a duplicate route.
+ */
+export function reconnectRoute(edges: RoutingFlowEdge[], edgeId: string, connection: Connection): RoutingFlowEdge[] {
+  const edge = edges.find((candidate) => candidate.id === edgeId);
+  const { source, target, sourceHandle, targetHandle } = connection;
+  if (!edge || !source || !target || !sourceHandle || !targetHandle || source === target) return edges;
+  const relation = edge.data?.relationType ?? "delegates_to";
+  if (hasDuplicateEdge(edges.filter((candidate) => candidate.id !== edgeId), source, target, relation)) return edges;
+  return edges.map((candidate) =>
+    candidate.id === edgeId ? { ...candidate, source, target, sourceHandle, targetHandle } : candidate,
   );
 }

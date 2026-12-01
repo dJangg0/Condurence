@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod models;
 pub mod pty;
 pub mod pulls;
+pub mod roles;
 pub mod runtime;
 pub mod settings;
 pub mod usage;
@@ -50,6 +51,8 @@ pub fn run() {
             ipc::commands::forget_repository,
             ipc::commands::load_graph,
             ipc::commands::save_graph,
+            ipc::commands::list_roles,
+            ipc::commands::save_role,
             ipc::commands::list_worktrees,
             ipc::commands::create_worktree,
             ipc::commands::archive_preview,
@@ -91,6 +94,7 @@ pub fn run() {
             ipc::commands::get_branch_diff,
             ipc::commands::list_worktree_files,
             ipc::commands::read_worktree_file,
+            ipc::commands::write_worktree_file,
             ipc::commands::start_review,
             ipc::commands::get_repo_git_settings,
             ipc::commands::save_repo_git_settings,

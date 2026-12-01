@@ -16,7 +16,8 @@ type Props = {
 
 /**
  * Every file of a workspace, as a tree with a search box and a viewer. What it shows is what git
- * lists for the workspace: tracked files and untracked ones that are not ignored.
+ * lists for the workspace: tracked files and untracked ones that are not ignored, plus `.env` files even
+ * when git ignores them. Any text file can be edited and saved, so secrets can be typed into `.env` by hand.
  */
 export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props) {
   const [listing, setListing] = useState<FileListing | null>(null);
@@ -28,6 +29,12 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
   const [contentError, setContentError] = useState<string | null>(null);
   // Answers that arrive after the user moved on are dropped.
   const generation = useRef(0);
+  // The text being typed into the open file, or null while the open file is not being edited.
+  const [draft, setDraft] = useState<string | null>(null);
+  // The `modified` of the file when typing began. A save is refused if the file changed after that.
+  const draftBase = useRef<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // A different workspace starts from a closed tree.
   useEffect(() => {
@@ -37,6 +44,8 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
     setContent(null);
     setContentError(null);
     setListing(null);
+    setDraft(null);
+    setSaveError(null);
   }, [worktreePath]);
 
   useEffect(() => {
@@ -69,6 +78,8 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
         if (generation.current !== mine) return;
         setContent(next);
         setContentError(null);
+        // A file read again under unsaved typing keeps what was typed.
+        setDraft((current) => (current !== null && next.path === selected ? current : null));
       })
       .catch((reason: unknown) => {
         if (generation.current !== mine) return;
@@ -93,7 +104,28 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
       return next;
     });
 
+  const dirty = draft !== null && content !== null && draft !== content.content;
+  const editable = selected !== null && content !== null && !content.binary && !content.truncated;
+
+  const save = async () => {
+    if (!selected || draft === null) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const modified = await ipc.writeWorktreeFile(worktreePath, selected, draft, draftBase.current);
+      setContent((current) => (current ? { ...current, content: draft, size: new TextEncoder().encode(draft).length, modified } : current));
+      setDraft(null);
+    } catch (reason) {
+      setSaveError(String(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const pick = (path: string) => {
+    if (path !== selected && dirty && !window.confirm("Discard the unsaved changes to this file?")) return;
+    setDraft(null);
+    setSaveError(null);
     setSelected(path);
     setContentError(null);
     // Reveal it in the tree, so clearing a search lands on the file.
@@ -186,18 +218,45 @@ export function FilesPane({ worktreePath, changed, version, onShowDiff }: Props)
                 {selected}
               </span>
               {content ? <span className="shrink-0 text-[11px] text-zinc-500">{formatSize(content.size)}</span> : null}
+              {editable && dirty ? <span className="shrink-0 text-[11px] text-amber-300">Unsaved</span> : null}
+              {editable ? (
+                <button
+                  type="button"
+                  onClick={() => void save()}
+                  disabled={!dirty || saving}
+                  className="shrink-0 rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  {saving ? "Saving…" : "Save"}
+                </button>
+              ) : null}
               {status ? (
                 <button type="button" onClick={() => onShowDiff(selected)} className="shrink-0 text-[11px] text-indigo-300 hover:text-indigo-200">
                   View changes
                 </button>
               ) : null}
             </div>
+            {saveError ? <div role="alert" className="border-b border-red-500/30 bg-red-500/10 px-4 py-1.5 text-[11px] text-red-300">{saveError}</div> : null}
             <div className="min-h-0 flex-1 overflow-auto">
-              <FileText content={content} error={contentError} />
+              {editable ? (
+                <textarea
+                  aria-label={`Edit ${selected}`}
+                  value={draft ?? content?.content ?? ""}
+                  onChange={(event) => {
+                    if (draft === null) draftBase.current = content?.modified ?? null;
+                    setDraft(event.target.value);
+                  }}
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  className="block h-full min-h-48 w-full resize-none bg-transparent p-3 font-mono text-[12px] leading-5 text-zinc-200 outline-none"
+                />
+              ) : (
+                <FileText content={content} error={contentError} />
+              )}
             </div>
           </>
         ) : (
-          <div className="p-6 text-sm text-zinc-500">Select a file to read it.</div>
+          <div className="p-6 text-sm text-zinc-500">Select a file to read or edit it.</div>
         )}
       </div>
     </div>

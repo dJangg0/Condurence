@@ -21,3 +21,11 @@ export function shownSession<T extends { id: string; cwd: string }>(
   const here = sessionsIn(sessions, cwd);
   return here.find((session) => session.id === selectedId) ?? here[here.length - 1] ?? null;
 }
+
+/** The label for a new shell in a workspace: "Shell" for the first, then "Shell 2", "Shell 3" and so on. */
+export function nextShellLabel(labels: readonly string[]): string {
+  for (let n = 1; ; n += 1) {
+    const label = n === 1 ? "Shell" : `Shell ${n}`;
+    if (!labels.includes(label)) return label;
+  }
+}

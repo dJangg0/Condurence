@@ -189,7 +189,7 @@ async fn run_live(child_provider: AgentProvider) -> Report {
 
     let goal = "Ask the greeter agent to say hello, then tell me exactly what it replied.";
     let run_id = router
-        .start_run(repo.clone(), graph(child_provider), "ceo".into(), goal.into())
+        .start_run(repo.clone(), graph(child_provider), "ceo".into(), goal.into(), false)
         .await
         .expect("run should start");
 

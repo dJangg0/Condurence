@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -15,6 +15,10 @@ import { EdgeInspector, NodeInspector } from "./Inspector";
 import { ApprovalQueue, RunLogPane, type LogLine } from "./RunPanel";
 import { ResumeRunButton } from "./ResumeRunButton";
 import { RunTabs, type AgentTab } from "./RunTabs";
+import { ShellTabs } from "./ShellTabs";
+import type { Role, RoleInfo } from "../lib/roles";
+import type { Session } from "./WorkspaceView";
+import { nextShellLabel } from "../lib/terminals";
 import { TaskLedger } from "./TaskLedger";
 import { applyLedgerEvent, EMPTY_LEDGER, ledgerFromEvents, type Ledger } from "../lib/ledger";
 import { TerminalPane } from "./TerminalPane";
@@ -25,7 +29,7 @@ import { ChangesPanel } from "./ChangesPanel";
 import { useRunChangeCount } from "../lib/useRunChangeCount";
 import { transcriptItems } from "../lib/history";
 import { goalSubmit } from "../lib/goalInput";
-import { events, ipc } from "../lib/ipc";
+import { events, ipc, newSessionId } from "../lib/ipc";
 import { describeHandoff } from "../lib/handoff";
 import { describeResume, describeWatchdog } from "../lib/journal";
 import { resumableRun } from "../lib/resume";
@@ -42,6 +46,7 @@ import {
   edgePresentation,
   fromFlow,
   hasDuplicateEdge,
+  reconnectRoute,
   rootCandidates,
   toFlow,
   uniqueNodeId,
@@ -106,7 +111,20 @@ function describeJournalEntry(kind: string, payload: Record<string, unknown>, no
  * `active` is false then: the run keeps listening, but the timers that only matter to someone
  * looking, and the save shortcut, stand down.
  */
-export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: string; active?: boolean }) {
+export function OrchestrationCanvas({
+  repoPath,
+  active = true,
+  shells = [],
+  onShellStart = () => undefined,
+  onShellEnd = () => undefined,
+}: {
+  repoPath: string;
+  active?: boolean;
+  /** The terminal sessions open in this workspace, owned by the app so they outlive the view. */
+  shells?: Session[];
+  onShellStart?: (session: Session) => void;
+  onShellEnd?: (id: string) => void;
+}) {
   const [nodes, setNodes, onNodesChange] = useNodesState<AgentFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<RoutingFlowEdge>([]);
   const [worktreeDefault, setWorktreeDefault] = useState<WorktreeMode>("isolated");
@@ -122,10 +140,48 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
   const [notice, setNotice] = useState<Notice | null>(null);
   const [rootId, setRootId] = useState("");
   const [goal, setGoal] = useState("");
+  // The roles to pick from: built in, and the ones in this workspace's `.orchestrator/roles/`.
+  const [roles, setRoles] = useState<RoleInfo[]>([]);
+  const [brokenRoles, setBrokenRoles] = useState<string[]>([]);
+  const loadRoles = useCallback(async () => {
+    try {
+      const listed = await ipc.listRoles(repoPath);
+      setRoles(listed.roles);
+      setBrokenRoles(listed.broken);
+    } catch {
+      // The dropdown then offers Custom only. A run still checks the roles it uses.
+    }
+  }, [repoPath]);
+  useEffect(() => {
+    void loadRoles();
+  }, [loadRoles]);
+  const createRole = useCallback(
+    async (role: Role) => {
+      const saved = await ipc.saveRole(repoPath, role);
+      await loadRoles();
+      return saved;
+    },
+    [repoPath, loadRoles],
+  );
+  // On by default: the team runs commands without prompts, and the CEO asks its questions first, so the
+  // user is asked once, up front, and then the work goes straight through. Untick it to be asked as it goes.
+  const [unattended, setUnattended] = useState(true);
+  const goalRef = useRef<HTMLTextAreaElement>(null);
+  // The goal field grows with its text, up to the height cap in its class.
+  useLayoutEffect(() => {
+    const field = goalRef.current;
+    if (!field) return;
+    field.style.height = "auto";
+    field.style.height = `${field.scrollHeight}px`;
+  }, [goal]);
   const [run, setRun] = useState<ActiveRun | null>(null);
   const [busy, setBusy] = useState(false);
   const [sessions, setSessions] = useState<Record<string, string>>({});
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  // The shell shown in the terminal area. While one is, Follow still moves the agent focus underneath
+  // but does not pull the terminal away from what the user is typing.
+  const [shellFocusId, setShellFocusId] = useState<string | null>(null);
+  const shownShell = shells.find((shell) => shell.id === shellFocusId) ?? null;
   const [log, setLog] = useState<LogLine[]>([]);
   // The task ledger, folded from the same journal events as the log, and which of the two the right panel shows.
   const [ledger, setLedger] = useState<Ledger>(EMPTY_LEDGER);
@@ -410,17 +466,38 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
 
   const onConnect = useCallback(
     (connection: Connection) => {
-      const { source, target } = connection;
+      const { source, target, sourceHandle, targetHandle } = connection;
       if (!source || !target || source === target) return;
       const data = defaultEdgeData();
       setEdges((current) => {
         if (hasDuplicateEdge(current, source, target, data.relationType)) return current;
         const id = `e-${source}-${target}-${Math.random().toString(36).slice(2, 7)}`;
-        return [...current, { id, source, target, data, ...edgePresentation(data) }];
+        // The route keeps the port it was dragged from or onto, so the card shows it on that port.
+        return [...current, { id, source, target, sourceHandle, targetHandle, data, ...edgePresentation(data) }];
       });
     },
     [setEdges],
   );
+
+  // Dragging an end of a selected route onto another port moves that end. Refused moves leave it in place.
+  const onReconnect = useCallback(
+    (oldEdge: RoutingFlowEdge, connection: Connection) => {
+      setEdges((current) => reconnectRoute(current, oldEdge.id, connection));
+    },
+    [setEdges],
+  );
+
+  const openShell = async () => {
+    const id = newSessionId();
+    const label = nextShellLabel(shells.map((shell) => shell.label));
+    try {
+      await ipc.spawnAgentPty(id, repoPath, "shell", 120, 30);
+      onShellStart({ id, cwd: repoPath, label });
+      setShellFocusId(id);
+    } catch (error) {
+      setNotice({ tone: "error", text: String(error) });
+    }
+  };
 
   const addAgent = () => {
     const id = uniqueNodeId("agent", nodes.map((node) => node.id));
@@ -486,7 +563,7 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
     try {
       // The backend reads the topology from disk, so a dirty canvas must be saved first.
       if (dirty && !(await persist())) return;
-      const runId = await ipc.startOrchestrationRun(repoPath, rootId, trimmedGoal);
+      const runId = await ipc.startOrchestrationRun(repoPath, rootId, trimmedGoal, unattended);
       showRun(
         runId,
         rootId,
@@ -526,7 +603,7 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
     try {
       // The backend reads the topology from disk, so a dirty canvas must be saved first.
       if (dirty && !(await persist())) return;
-      const runId = await ipc.resumeOrchestrationRun(resumable.id);
+      const runId = await ipc.resumeOrchestrationRun(resumable.id, unattended);
       setRootId(resumable.rootNodeId);
       showRun(
         runId,
@@ -659,12 +736,15 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
             ))}
           </select>
         </label>
-        <input
+        {/* A textarea, not an input: a single-line field collapses pasted line breaks. Enter sends, Shift+Enter adds a line. */}
+        <textarea
+          ref={goalRef}
+          rows={1}
           value={goal}
           onChange={(e) => setGoal(e.target.value)}
           onKeyDown={(event) => {
             // Enter confirms an IME composition without submitting, so leave that Enter alone.
-            if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
             event.preventDefault();
             submitGoal();
           }}
@@ -672,8 +752,21 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
             run ? "Message the CEO, then press Enter" : "Goal for the orchestrator, e.g. add dark mode to settings"
           }
           disabled={busy}
-          className="min-w-48 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-indigo-500 disabled:opacity-50"
+          className="max-h-40 min-w-48 flex-1 resize-none rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-indigo-500 disabled:opacity-50"
         />
+        <label
+          className="flex items-center gap-1.5 text-xs text-zinc-400"
+          title="After you approve the plan, the team installs, tests and runs commands without asking, and anything it needs from you comes through the CEO, which asks before it delegates. Untick it to be prompted as agents work. Applies to the next run."
+        >
+          <input
+            type="checkbox"
+            checked={unattended}
+            onChange={(e) => setUnattended(e.target.checked)}
+            disabled={run !== null}
+            className="accent-amber-500"
+          />
+          Unattended
+        </label>
         {run ? (
           <button type="button" onClick={() => void stopRun()} disabled={busy} className="rounded-md bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50">
             Stop run
@@ -719,6 +812,10 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            // Dropping anywhere near a card, not only on its small port, connects to the nearest port.
+            connectionRadius={60}
+            edgesReconnectable
+            onReconnect={onReconnect}
             onNodeClick={(_, node) => {
               setSelection({ kind: "node", id: node.id });
               if (sessions[node.id]) {
@@ -757,6 +854,9 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
               node={selectedNode}
               onChange={(patch) => updateNode(selectedNode.id, patch)}
               onDelete={() => deleteNode(selectedNode.id)}
+              roles={roles}
+              brokenRoles={brokenRoles}
+              onCreateRole={createRole}
             />
           ) : selectedEdge ? (
             <EdgeInspector
@@ -824,8 +924,9 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
         <div className="flex min-w-0 flex-1 flex-col">
           <RunTabs
             tabs={tabs}
-            focusNodeId={focusNodeId}
+            focusNodeId={shownShell ? null : focusNodeId}
             onFocus={(nodeId) => {
+              setShellFocusId(null);
               setFocusNodeId(nodeId);
               setFollow(false);
             }}
@@ -838,16 +939,32 @@ export function OrchestrationCanvas({ repoPath, active = true }: { repoPath: str
             }}
             now={now}
           />
+          <ShellTabs
+            shells={shells}
+            selectedId={shownShell?.id ?? null}
+            onSelect={setShellFocusId}
+            onOpen={() => void openShell()}
+            onEnd={(id) => {
+              if (id === shellFocusId) setShellFocusId(null);
+              onShellEnd(id);
+            }}
+          />
           <div className="min-h-0 flex-1">
             {/* Every agent's terminal stays mounted and only the focused one is shown. Follow moves the focus
                 between agents, and remounting the orchestrator's terminal replayed a byte tail that dropped its
                 earlier progress each time focus came back. */}
             {Object.entries(sessions).map(([nodeId, sessionId]) => (
-              <div key={sessionId} className={nodeId === focusNodeId ? "h-full" : "hidden"}>
+              <div key={sessionId} className={nodeId === focusNodeId && !shownShell ? "h-full" : "hidden"}>
                 <TerminalPane sessionId={sessionId} interactive={run !== null && nodeId === run.rootId} />
               </div>
             ))}
-            {focusSession ? null : (
+            {/* Shells stay mounted like the agents' terminals, so switching tabs keeps their output. */}
+            {shells.map((shell) => (
+              <div key={shell.id} className={shell.id === shownShell?.id ? "h-full" : "hidden"}>
+                <TerminalPane sessionId={shell.id} interactive />
+              </div>
+            ))}
+            {focusSession || shownShell ? null : (
               <div className="p-4 text-xs text-zinc-500">
                 {run ? "Waiting for agents to start…" : "Run the topology to open live agent terminals. Click a node to inspect its stream."}
               </div>

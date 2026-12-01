@@ -9,6 +9,6 @@ describe("FilesPane", () => {
     );
     expect(markup).toContain('aria-label="Find a file"');
     expect(markup).toContain("Reading files…");
-    expect(markup).toContain("Select a file to read it.");
+    expect(markup).toContain("Select a file to read or edit it.");
   });
 });

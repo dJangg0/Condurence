@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::error::AppResult;
 use crate::graph::{AccessLevel, AgentProvider, GraphNode, OrchestrationGraph, RelationType, WorktreeMode};
+use super::permissions::Grants;
 
 /// MCP server key registered with every provider CLI.
 pub const SERVER_KEY: &str = "Condurence";
@@ -96,7 +97,8 @@ pub fn tool_descriptors(graph: &OrchestrationGraph, node_id: &str, delegated: bo
                     "type": "object",
                     "properties": {
                         "blocker_description": { "type": "string" },
-                        "context": { "type": "string" }
+                        "context": { "type": "string" },
+                        "task_id": { "type": "string", "description": TASK_ID_DESCRIPTION }
                     },
                     "required": ["blocker_description"]
                 }),
@@ -112,7 +114,7 @@ pub fn tool_descriptors(graph: &OrchestrationGraph, node_id: &str, delegated: bo
     if !delegated {
         tools.push(json!({
             "name": PLAN_TOOL,
-            "description": "Set the plan the run follows: the tasks in order, and what each one depends on. Delegate each task by its id once the tasks it depends on are accepted. Tasks that have started keep their state. Tasks that have not started and are left out of the new plan are dropped.",
+            "description": "Set the plan the run follows: the tasks in order, and what each one depends on. Delegate each task by its id once the tasks it depends on are accepted. To add a task mid-run, send only the new task and what it depends on: tasks that have started are kept as they are, even when left out. Tasks that have not started and are left out of the new plan are dropped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,6 +186,9 @@ pub fn instructions(graph: &OrchestrationGraph, node: &GraphNode, repo_root: &Pa
 
     out.push_str("## Scope\n");
     out.push_str("- Your working directory is your assigned git worktree. Stay inside it.\n");
+    if node.data.access == AccessLevel::Verify {
+        out.push_str(VERIFY_ACCESS_RULE);
+    }
     if node.data.context_paths.is_empty() {
         out.push_str("- No restricted context paths: use judgement within the worktree.\n");
     } else {
@@ -240,6 +245,23 @@ pub fn instructions(graph: &OrchestrationGraph, node: &GraphNode, repo_root: &Pa
     out
 }
 
+/// Told to a verifying agent whatever its provider is: only some CLIs can deny the edit tools, so this is
+/// the rule for the others, and the runtime checks the tracked files afterwards for all of them.
+const VERIFY_ACCESS_RULE: &str = "- You may run commands freely: install dependencies, typecheck, run unit and end-to-end tests, start a dev server. Do not ask for approval to run them.\n\
+- Do not edit, create, move or delete tracked files, and do not run formatters, code generators or `git` commands that change files. Output that is ignored or untracked, such as `node_modules`, build output and test reports, is fine. If a check fails, report it with the command and its output so the developer can fix it. The runtime fails your attempt if a tracked file changed.\n";
+
+/// Added to a delegated agent's instructions when the run is unattended. Whatever it needs from the user goes
+/// through the orchestrator, which asked for everything it could before it delegated.
+pub const CHILD_UNATTENDED_RULE: &str = "\n## Working unattended\nNo one is watching this session, so a question would never be answered and a permission prompt would stall you. Run what your task needs. If you are missing information you cannot find in the repository, do not wait and do not guess: report status `blocked` with the question in `open_questions`, and the orchestrator will ask the user.\n";
+
+/// Adds the unattended rule to a root's instructions. A root with no team has nobody to hand work to,
+/// so it is left alone.
+pub fn add_unattended_rule(system: &mut String, graph: &OrchestrationGraph, root: &GraphNode) {
+    if has_delegate_routes(graph, &root.id) {
+        system.push_str(ROOT_UNATTENDED_RULE);
+    }
+}
+
 /// The root's mandate when it has a team to delegate to: the root coordinates and the team does
 /// the work. These are rules, not advice, because a root that can run commands and edit files
 /// will otherwise do small jobs itself, which skips the team and its verification.
@@ -253,7 +275,14 @@ const ROOT_PLAN_MODE_RULE: &str = "- You start in plan mode. Read what you need,
 /// For a root whose provider has no plan mode: the same plan-then-approve flow, asked for in words.
 const ROOT_PLAN_FIRST_RULE: &str = "- Before you delegate, read what you need, then propose a plan: which team member takes each task, and in what order. Once the user approves it, record a multi-step plan with plan_tasks, then delegate each task by its id.\n";
 
-const ROOT_DELEGATION_TAIL: &str = "- If no team member fits a task, tell the user what is missing and ask how to proceed. Do not do the work yourself.\n\
+/// Added to the root's instructions when the run is unattended. Delegated agents then run commands
+/// without asking, and nobody is there to answer a question once they start, so the root asks first.
+pub const ROOT_UNATTENDED_RULE: &str = "- This run is unattended. Once the user approves your plan, your team runs commands (installs, tests, a dev server) with no one to answer a prompt, so settle everything first. Before you delegate, ask the user every question the work needs: credentials, ports, test data, which commands may run, and any choice you would otherwise stop for. After that, delegate the whole plan without asking again. Stop and ask only for a critical flaw: something destructive, irreversible or outside this repository.\n";
+
+const ROOT_DELEGATION_TAIL: &str = "- Plan only what the user asked for. Do not add exports, documentation, previews or other extras they did not request. When the first deliverable is done, summarize it and stop.\n\
+- A task that comes back blocked or failed because of the environment (a missing tool, a permission, a missing credential) will not succeed on retry. Do not retry it, rename it, or re-plan it under a new task id. Report what blocked it, say what is already delivered, and ask the user how to proceed.\n\
+- If the delegated work is already delivered, finish with your summary instead of starting more tasks.\n\
+- If no team member fits a task, tell the user what is missing and ask how to proceed. Do not do the work yourself.\n\
 - Summarize each delegated result for the user: what changed, and whether its checks passed.\n";
 
 /// Whether this node has a `delegates_to` route, so there is a team to hand work to.
@@ -422,12 +451,15 @@ pub fn invocation(
     bridge: &BridgeAddress,
     run_dir: &Path,
 ) -> AppResult<Invocation> {
-    invocation_with_access(provider, mode, model, effort, system, prompt, bridge, run_dir, AccessLevel::ReadWrite, false)
+    invocation_with_access(provider, mode, model, effort, system, prompt, bridge, run_dir, AccessLevel::ReadWrite, false, false)
 }
 
 /// Edit and shell tools a read-only Claude session is not allowed to use. Shell is included,
 /// because a shell command can write as easily as an edit. The gates run the checks instead.
 const CLAUDE_READ_ONLY_DENIED: &str = "--disallowedTools=Bash,Edit,Write,NotebookEdit";
+
+/// What a verifying Claude session may not use: the edit tools. Shell stays, so it can install and test.
+const CLAUDE_VERIFY_DENIED: &str = "--disallowedTools=Edit,Write,NotebookEdit";
 
 /// [`invocation`] for a node with the given access. A read-only node gets the provider's read-only
 /// mode where the CLI has one. Gemini and OpenCode have none that is verified here, so for them
@@ -445,8 +477,40 @@ pub fn invocation_with_access(
     run_dir: &Path,
     access: AccessLevel,
     plan: bool,
+    unattended: bool,
 ) -> AppResult<Invocation> {
+    invocation_full(provider, mode, model, effort, system, prompt, bridge, run_dir, access, plan, unattended, &Grants::default())
+}
+
+/// [`invocation_with_access`] with what the app pre-approves for the agent (see `permissions::Grants`):
+/// the commands a delegated Claude agent may run without asking, and the orchestrator's own tools, which
+/// every provider's CLI would otherwise stop to ask about. They are handed over with `--settings`, from a file in the run's own folder, so the
+/// repository and its worktrees are never written to. Only a writing agent gets them: a verifying agent
+/// already has the shell, and a read-only agent must not.
+#[allow(clippy::too_many_arguments)]
+pub fn invocation_full(
+    provider: AgentProvider,
+    mode: Mode,
+    model: &str,
+    effort: &str,
+    system: &str,
+    prompt: &str,
+    bridge: &BridgeAddress,
+    run_dir: &Path,
+    access: AccessLevel,
+    plan: bool,
+    unattended: bool,
+    grants: &Grants,
+) -> AppResult<Invocation> {
+    let allow_rules = grants.commands.as_slice();
     let read_only = access == AccessLevel::ReadOnly;
+    // A verifying agent (debugger, QA) runs commands: installs, checks, end-to-end tests. It never waits
+    // on a prompt, whatever the run's setting, and it cannot edit files where the CLI lets us deny that.
+    let verify = access == AccessLevel::Verify;
+    // Unattended runs are for development: a delegated agent that can write may run its own checks
+    // (installs, tests, a dev server) without a prompt nobody is there to answer. A read-only agent
+    // never gets this, so its shell stays denied, and a verifying one has its own rules above.
+    let unattended_writer = unattended && access == AccessLevel::ReadWrite && mode == Mode::Headless;
     std::fs::create_dir_all(run_dir)?;
     // Ephemeral, auditable copy of exactly what the agent was told (HANDOFF §6.3).
     std::fs::write(run_dir.join(format!("{}-instructions.md", bridge.instance_id)), system)?;
@@ -458,6 +522,7 @@ pub fn invocation_with_access(
         AgentProvider::Claude => {
             let config = run_dir.join(format!("{stem}-mcp.json"));
             std::fs::write(&config, serde_json::to_string_pretty(&json!({ "mcpServers": { SERVER_KEY: server } }))?)?;
+            let mut cleanup = vec![config.clone()];
             let mut args = Vec::new();
             match mode {
                 Mode::Interactive => {
@@ -471,8 +536,9 @@ pub fn invocation_with_access(
                 }
                 Mode::Headless => {
                     args.extend(["-p".into(), prompt.to_string()]);
+                    let permission_mode = if unattended_writer { "bypassPermissions" } else { "acceptEdits" };
                     args.extend(
-                        ["--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"]
+                        ["--output-format", "stream-json", "--verbose", "--permission-mode", permission_mode]
                             .map(String::from),
                     );
                 }
@@ -487,8 +553,18 @@ pub fn invocation_with_access(
             // The `=` form keeps the variadic flag from swallowing the arguments after it.
             if read_only {
                 args.push(CLAUDE_READ_ONLY_DENIED.into());
+            } else if verify {
+                args.push(CLAUDE_VERIFY_DENIED.into());
             }
-            args.push(format!("--allowedTools=mcp__{SERVER_KEY}"));
+            // A verifying agent also gets the shell, which is what lets it run its checks unprompted.
+            let allowed = if verify { format!("--allowedTools=mcp__{SERVER_KEY},Bash") } else { format!("--allowedTools=mcp__{SERVER_KEY}") };
+            args.push(allowed);
+            if mode == Mode::Headless && access == AccessLevel::ReadWrite && !allow_rules.is_empty() {
+                let settings = run_dir.join(format!("{stem}-settings.json"));
+                std::fs::write(&settings, serde_json::to_string_pretty(&super::permissions::claude_settings(allow_rules))?)?;
+                args.extend(["--settings".into(), settings.to_string_lossy().into_owned()]);
+                cleanup.push(settings);
+            }
             args.extend(["--mcp-config".into(), config.to_string_lossy().into_owned()]);
             if !system.is_empty() {
                 args.extend(["--append-system-prompt".into(), system.to_string()]);
@@ -498,7 +574,7 @@ pub fn invocation_with_access(
                 args,
                 env: vec![],
                 result_file: None,
-                cleanup: vec![config],
+                cleanup,
             })
         }
         AgentProvider::Codex => {
@@ -518,6 +594,10 @@ pub fn invocation_with_access(
             }
             if read_only && mode == Mode::Interactive {
                 args.extend(["-s".into(), "read-only".into()]);
+            }
+            // The workspace-write sandbox has no network, so an install or a package fetch fails there.
+            if (unattended_writer || verify) && mode == Mode::Headless {
+                args.extend(["-c".into(), "sandbox_workspace_write.network_access=true".into()]);
             }
             // Codex prints a token counter after its reply, so the end of its terminal log is not
             // the answer. `-o` writes the final message alone to a file the router reads instead.
@@ -563,6 +643,7 @@ pub fn invocation_with_access(
             let home = run_dir.join(format!("{stem}-home"));
             let user_gemini = crate::runtime::home_dir().map(|dir| dir.join(".gemini"));
             prepare_agy_home(&home, user_gemini.as_deref(), &server)?;
+            let mut agy_cleanup = vec![home.clone()];
             let full = join_prompt(system, prompt);
             let mut args = Vec::new();
             match mode {
@@ -584,6 +665,15 @@ pub fn invocation_with_access(
                     args.push("--dangerously-skip-permissions".into());
                 }
             }
+            // The orchestrator's own tools are pre-approved, so a Gemini orchestrator does not stop to ask before
+            // each delegation. `mcp(<server>/<tool>)` is the form agy itself saves a grant in.
+            if !grants.orchestrator_tools.is_empty() {
+                let allow: Vec<String> = grants.orchestrator_tools.iter().map(|tool| format!("mcp({SERVER_KEY}/{tool})")).collect();
+                let settings = run_dir.join(format!("{stem}-settings.json"));
+                std::fs::write(&settings, serde_json::to_string_pretty(&json!({ "permissions": { "allow": allow } }))?)?;
+                args.extend(["--settings".into(), settings.to_string_lossy().into_owned()]);
+                agy_cleanup.push(settings);
+            }
             // agy has no trust flag: workspace trust is asked once, on first launch.
             push_model(&mut args, model, "--model");
             push_agy_effort(&mut args, effort);
@@ -592,7 +682,7 @@ pub fn invocation_with_access(
                 args,
                 env: vec![("HOME".into(), home.to_string_lossy().into_owned())],
                 result_file: None,
-                cleanup: vec![home],
+                cleanup: agy_cleanup,
             })
         }
         AgentProvider::Opencode => {
@@ -604,13 +694,17 @@ pub fn invocation_with_access(
                 "command": std::iter::once(exe.clone()).chain(bridge_args(bridge)).collect::<Vec<_>>(),
                 "enabled": true
             });
-            std::fs::write(
-                &config,
-                serde_json::to_string_pretty(&json!({
-                    "$schema": "https://opencode.ai/config.json",
-                    "mcp": { SERVER_KEY: server_local }
-                }))?,
-            )?;
+            let mut opencode_config = json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": { SERVER_KEY: server_local }
+            });
+            // OpenCode's own permission setting refuses edits for an agent that must not make them. A read-only
+            // agent gets no shell either, and a verifying one keeps it. A writer is left as it was.
+            if access != AccessLevel::ReadWrite {
+                let bash = if read_only { "deny" } else { "allow" };
+                opencode_config["permission"] = json!({ "edit": "deny", "bash": bash });
+            }
+            std::fs::write(&config, serde_json::to_string_pretty(&opencode_config)?)?;
             let full = join_prompt(system, prompt);
             let env = vec![("OPENCODE_CONFIG".into(), config.to_string_lossy().into_owned())];
             let mut args = Vec::new();
@@ -812,17 +906,17 @@ mod tests {
         let exe = PathBuf::from("/bin/condurence");
         let bridge = BridgeAddress { exe: &exe, port: 4000, run_id: "run1", instance_id: "ceo.0", token: "t" };
         let planned = invocation_with_access(
-            AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "plan it", &bridge, dir.path(), AccessLevel::ReadWrite, true,
+            AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "plan it", &bridge, dir.path(), AccessLevel::ReadWrite, true, false,
         )
         .unwrap();
         assert!(planned.args.windows(2).any(|pair| pair == ["--mode", "plan"]), "{:?}", planned.args);
         let unplanned = invocation_with_access(
-            AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "plan it", &bridge, dir.path(), AccessLevel::ReadWrite, false,
+            AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "plan it", &bridge, dir.path(), AccessLevel::ReadWrite, false, false,
         )
         .unwrap();
         assert!(!unplanned.args.contains(&"plan".to_string()), "{:?}", unplanned.args);
         let headless = invocation_with_access(
-            AgentProvider::Gemini, Mode::Headless, "", "", "SYS", "do it", &bridge, dir.path(), AccessLevel::ReadWrite, true,
+            AgentProvider::Gemini, Mode::Headless, "", "", "SYS", "do it", &bridge, dir.path(), AccessLevel::ReadWrite, true, false,
         )
         .unwrap();
         assert!(!headless.args.windows(2).any(|pair| pair == ["--mode", "plan"]), "a delegated child is never in plan mode: {:?}", headless.args);
@@ -859,6 +953,7 @@ mod tests {
             dir.path(),
             AccessLevel::ReadWrite,
             starts_in_plan_mode(&graph, ceo),
+            false,
         )
         .unwrap();
         assert!(plan_flag(&planned.args), "{:?}", planned.args);
@@ -1165,6 +1260,253 @@ mod tests {
     }
 
     #[test]
+    fn unattended_works_whichever_provider_leads_and_whichever_one_a_child_uses() {
+        // The root can be any provider, so the question-first rule does not depend on which one it is.
+        for provider in [AgentProvider::Claude, AgentProvider::Codex, AgentProvider::Gemini, AgentProvider::Opencode] {
+            let mut graph = default_graph();
+            let ceo = graph.nodes.iter_mut().find(|n| n.id == "ceo").unwrap();
+            ceo.data.provider = provider;
+            let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
+            let mut text = instructions(&graph, ceo, Path::new("/repo"), false);
+            add_unattended_rule(&mut text, &graph, ceo);
+            assert!(text.contains("This run is unattended"), "{provider:?} as the root: {text}");
+        }
+        // And every provider's delegated child runs without a prompt nobody can answer.
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let child = |provider| {
+            invocation_with_access(provider, Mode::Headless, "", "", "SYS", "go", &bridge, dir.path(), AccessLevel::ReadWrite, false, true)
+                .unwrap()
+                .args
+        };
+        assert!(child(AgentProvider::Claude).contains(&"bypassPermissions".to_string()));
+        assert!(child(AgentProvider::Codex).contains(&"sandbox_workspace_write.network_access=true".to_string()));
+        assert!(child(AgentProvider::Gemini).contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(child(AgentProvider::Opencode).contains(&"--auto".to_string()));
+    }
+
+    #[test]
+    fn a_verifying_agent_runs_commands_without_prompts_and_is_told_it_may_not_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let build = |provider, access, unattended| {
+            invocation_with_access(provider, Mode::Headless, "", "", "SYS", "go", &bridge, dir.path(), access, false, unattended)
+                .unwrap()
+                .args
+        };
+        // Claude: the edit tools are denied and the shell is allowed, with or without the run's Unattended setting.
+        for unattended in [false, true] {
+            let args = build(AgentProvider::Claude, AccessLevel::Verify, unattended);
+            assert!(args.contains(&CLAUDE_VERIFY_DENIED.to_string()), "{args:?}");
+            assert!(args.contains(&format!("--allowedTools=mcp__{SERVER_KEY},Bash")), "{args:?}");
+            assert!(!args.contains(&"bypassPermissions".to_string()), "no blanket bypass: {args:?}");
+        }
+        let writer = build(AgentProvider::Claude, AccessLevel::ReadWrite, false);
+        assert!(writer.contains(&format!("--allowedTools=mcp__{SERVER_KEY}")), "a writer's shell is unchanged");
+        // Codex: the writable sandbox with network, so installs work.
+        let codex = build(AgentProvider::Codex, AccessLevel::Verify, false);
+        assert!(codex.windows(2).any(|pair| pair == ["-s", "workspace-write"]), "{codex:?}");
+        assert!(codex.contains(&"sandbox_workspace_write.network_access=true".to_string()));
+        // Every provider is told the rule in its instructions, because only some CLIs can enforce it.
+        let mut graph = default_graph();
+        let debugger = graph.nodes.iter().find(|n| n.id == "debugger").unwrap().clone();
+        for provider in [AgentProvider::Claude, AgentProvider::Codex, AgentProvider::Gemini, AgentProvider::Opencode] {
+            let mut node = debugger.clone();
+            node.data.provider = provider;
+            let text = instructions(&graph, &node, Path::new("/repo"), true);
+            assert!(text.contains("You may run commands freely"), "{provider:?}: {text}");
+            assert!(text.contains("The runtime fails your attempt if a tracked file changed"), "{provider:?}");
+        }
+        let developer = graph.nodes.iter_mut().find(|n| n.id == "senior-dev").unwrap();
+        assert!(!instructions(&default_graph(), developer, Path::new("/repo"), true).contains("You may run commands freely"));
+    }
+
+    #[test]
+    fn a_writing_claude_agent_gets_the_projects_rules_from_the_run_folder_and_no_one_else_does() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let rules = vec!["Bash(pnpm test:*)".to_string(), "Bash(git status:*)".to_string()];
+        let grants = Grants { commands: rules.clone(), orchestrator_tools: Vec::new() };
+        let build = |provider, mode, access| {
+            invocation_full(provider, mode, "", "", "SYS", "go", &bridge, run_dir.path(), access, false, false, &grants).unwrap()
+        };
+        let settings_arg = |inv: &Invocation| inv.args.iter().position(|a| a == "--settings").map(|at| inv.args[at + 1].clone());
+
+        let writer = build(AgentProvider::Claude, Mode::Headless, AccessLevel::ReadWrite);
+        let path = PathBuf::from(settings_arg(&writer).expect("a writer gets the rules"));
+        assert!(path.starts_with(run_dir.path()), "the file is in the run's own folder, not the repository: {path:?}");
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["permissions"]["allow"], serde_json::json!(rules));
+        assert!(writer.cleanup.contains(&path), "the file is removed with the rest of the run's files");
+
+        for (provider, mode, access, why) in [
+            (AgentProvider::Claude, Mode::Headless, AccessLevel::ReadOnly, "a read-only agent must not run commands"),
+            (AgentProvider::Claude, Mode::Headless, AccessLevel::Verify, "a verifying agent already has the shell"),
+            (AgentProvider::Claude, Mode::Interactive, AccessLevel::ReadWrite, "the root is answered by the user"),
+            (AgentProvider::Codex, Mode::Headless, AccessLevel::ReadWrite, "the flag is Claude's"),
+            (AgentProvider::Gemini, Mode::Headless, AccessLevel::ReadWrite, "the flag is Claude's"),
+        ] {
+            assert!(settings_arg(&build(provider, mode, access)).is_none(), "{why}");
+        }
+        // Nothing to allow, nothing written.
+        let none = invocation_full(AgentProvider::Claude, Mode::Headless, "", "", "SYS", "go", &bridge, run_dir.path(), AccessLevel::ReadWrite, false, false, &Grants::default()).unwrap();
+        assert!(settings_arg(&none).is_none());
+    }
+
+    #[test]
+    fn a_delegated_agent_in_an_unattended_run_sends_its_questions_to_the_orchestrator() {
+        assert!(CHILD_UNATTENDED_RULE.contains("report status `blocked`"));
+        assert!(CHILD_UNATTENDED_RULE.contains("open_questions"));
+        assert!(CHILD_UNATTENDED_RULE.contains("orchestrator will ask the user"));
+    }
+
+    /// Whether the launch built for this provider and access stops edits in the CLI itself, read off the
+    /// flags and config the launch really contains, and not off the table it is checked against.
+    fn launch_stops_edits(provider: AgentProvider, access: AccessLevel) -> bool {
+        use super::super::permissions::Grants;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let inv = invocation_full(provider, Mode::Headless, "", "", "SYS", "go", &bridge, dir.path(), access, false, false, &Grants::default()).unwrap();
+        match provider {
+            AgentProvider::Claude => inv.args.iter().any(|a| a.starts_with("--disallowedTools=") && a.contains("Edit")),
+            AgentProvider::Codex => inv.args.windows(2).any(|pair| pair == ["-s", "read-only"]),
+            // The config file the launch wrote and the CLI reads.
+            AgentProvider::Opencode => {
+                let path = inv.env.iter().find(|(key, _)| key == "OPENCODE_CONFIG").map(|(_, value)| value.clone()).unwrap();
+                let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                config["permission"]["edit"] == "deny"
+            }
+            // Nothing in the launch says no to an edit, which is why this provider is `CheckedAfterwards`.
+            AgentProvider::Gemini => false,
+        }
+    }
+
+    #[test]
+    fn the_table_of_what_each_provider_enforces_matches_what_the_launches_do() {
+        use super::super::permissions::{edit_enforcement, Enforcement};
+        for provider in [AgentProvider::Claude, AgentProvider::Codex, AgentProvider::Gemini, AgentProvider::Opencode] {
+            for access in [AccessLevel::ReadWrite, AccessLevel::ReadOnly, AccessLevel::Verify] {
+                let stops = launch_stops_edits(provider, access);
+                match edit_enforcement(provider, access) {
+                    Enforcement::InCli => assert!(stops, "{provider:?} {access:?} is listed as stopped by the CLI, but the launch does not"),
+                    Enforcement::CheckedAfterwards => assert!(!stops, "{provider:?} {access:?} is listed as checked afterwards, but the launch already stops it: say so in the table"),
+                    Enforcement::NotApplicable => assert!(!stops, "{provider:?} {access:?} is free to write, so nothing should stop it"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_verifying_or_read_only_agent_keeps_the_shell_the_same_way_on_every_provider_that_can_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let opencode = |access| {
+            let inv = invocation_with_access(AgentProvider::Opencode, Mode::Headless, "", "", "SYS", "go", &bridge, dir.path(), access, false, false).unwrap();
+            let path = inv.env.iter().find(|(key, _)| key == "OPENCODE_CONFIG").map(|(_, value)| value.clone()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        // Verify: no edits, the shell kept. Read-only: neither. A writer's config is as it was.
+        assert_eq!(opencode(AccessLevel::Verify)["permission"], serde_json::json!({ "edit": "deny", "bash": "allow" }));
+        assert_eq!(opencode(AccessLevel::ReadOnly)["permission"], serde_json::json!({ "edit": "deny", "bash": "deny" }));
+        assert!(opencode(AccessLevel::ReadWrite).get("permission").is_none());
+    }
+
+    #[test]
+    fn the_orchestrator_may_call_its_own_tools_without_asking_whichever_provider_leads() {
+        use super::super::permissions::Grants;
+        let graph = default_graph();
+        let tools: Vec<String> = tool_descriptors(&graph, "ceo", false).iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        assert!(tools.contains(&"delegate_to_senior-dev".to_string()) && tools.contains(&PLAN_TOOL.to_string()), "{tools:?}");
+        let grants = Grants { commands: Vec::new(), orchestrator_tools: tools.clone() };
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let lead = |provider| {
+            invocation_full(provider, Mode::Interactive, "", "", "SYS", "goal", &bridge, dir.path(), AccessLevel::ReadWrite, false, false, &grants).unwrap()
+        };
+
+        // Claude pre-approves the whole server, and Codex approves its tools.
+        assert!(lead(AgentProvider::Claude).args.contains(&format!("--allowedTools=mcp__{SERVER_KEY}")));
+        let codex = lead(AgentProvider::Codex).args;
+        assert!(codex.iter().any(|a| a.contains("default_tools_approval_mode") && a.contains("approve")), "{codex:?}");
+
+        // Antigravity grants each tool in the form it saves a grant in, from the run's own folder.
+        let gemini = lead(AgentProvider::Gemini);
+        let at = gemini.args.iter().position(|a| a == "--settings").expect("a Gemini orchestrator gets its grants");
+        let path = PathBuf::from(&gemini.args[at + 1]);
+        assert!(path.starts_with(dir.path()), "{path:?}");
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let allow: Vec<&str> = written["permissions"]["allow"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(allow.contains(&"mcp(Condurence/delegate_to_senior-dev)"), "{allow:?}");
+        assert!(allow.contains(&"mcp(Condurence/plan_tasks)"), "{allow:?}");
+        assert_eq!(allow.len(), tools.len(), "exactly the tools this agent has");
+        assert!(gemini.cleanup.contains(&path), "removed with the run's other files");
+        // No tools, no file, no flag.
+        let none = invocation_with_access(AgentProvider::Gemini, Mode::Interactive, "", "", "SYS", "goal", &bridge, dir.path(), AccessLevel::ReadWrite, false, false).unwrap();
+        assert!(!none.args.contains(&"--settings".to_string()));
+    }
+
+    #[test]
+    fn every_route_tool_accepts_a_task_id() {
+        let graph = default_graph();
+        for node in &graph.nodes {
+            for tool in tool_descriptors(&graph, &node.id, false) {
+                let name = tool["name"].as_str().unwrap();
+                if name.starts_with("delegate_to_") || name.starts_with("verify_with_") || name.starts_with("escalate_to_") {
+                    assert!(tool["inputSchema"]["properties"]["task_id"].is_object(), "{name} has no task_id");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unattended_root_with_a_team_is_told_to_ask_everything_before_it_delegates() {
+        let graph = default_graph();
+        let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
+        let mut text = instructions(&graph, ceo, Path::new("/repo"), false);
+        add_unattended_rule(&mut text, &graph, ceo);
+        assert!(text.contains("This run is unattended"), "{text}");
+        assert!(text.contains("ask the user every question"), "{text}");
+
+        let alone = OrchestrationGraph { edges: vec![], ..default_graph() };
+        let mut text = instructions(&alone, ceo, Path::new("/repo"), false);
+        add_unattended_rule(&mut text, &alone, ceo);
+        assert!(!text.contains("This run is unattended"), "{text}");
+    }
+
+    #[test]
+    fn an_unattended_writer_runs_without_permission_prompts_and_a_reader_never_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = bridge_for(&exe);
+        let build = |provider, mode, access, unattended| {
+            invocation_with_access(provider, mode, "", "", "SYS", "go", &bridge, dir.path(), access, false, unattended).unwrap().args
+        };
+        let mode_of = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--permission-mode").expect("a permission mode");
+            args[at + 1].clone()
+        };
+        let claude = |access, unattended| build(AgentProvider::Claude, Mode::Headless, access, unattended);
+        assert_eq!(mode_of(&claude(AccessLevel::ReadWrite, false)), "acceptEdits");
+        assert_eq!(mode_of(&claude(AccessLevel::ReadWrite, true)), "bypassPermissions");
+        let reader = claude(AccessLevel::ReadOnly, true);
+        assert_eq!(mode_of(&reader), "acceptEdits", "a read-only agent is never unlocked");
+        assert!(reader.contains(&CLAUDE_READ_ONLY_DENIED.to_string()));
+        // The root is interactive: the user answers its prompts, so it is left as it is.
+        assert!(!build(AgentProvider::Claude, Mode::Interactive, AccessLevel::ReadWrite, true).contains(&"bypassPermissions".to_string()));
+
+        let network = "sandbox_workspace_write.network_access=true".to_string();
+        assert!(build(AgentProvider::Codex, Mode::Headless, AccessLevel::ReadWrite, true).contains(&network));
+        assert!(!build(AgentProvider::Codex, Mode::Headless, AccessLevel::ReadWrite, false).contains(&network));
+        assert!(!build(AgentProvider::Codex, Mode::Headless, AccessLevel::ReadOnly, true).contains(&network));
+    }
+
+    #[test]
     fn read_only_claude_cannot_use_edit_or_shell_tools() {
         let dir = tempfile::tempdir().unwrap();
         let exe = PathBuf::from("/bin/condurence");
@@ -1179,6 +1521,7 @@ mod tests {
             &bridge,
             dir.path(),
             AccessLevel::ReadOnly,
+            false,
             false,
         )
         .unwrap();
@@ -1210,6 +1553,7 @@ mod tests {
             dir.path(),
             AccessLevel::ReadOnly,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(sandbox_of(&headless.args), "read-only");
@@ -1224,6 +1568,7 @@ mod tests {
             &bridge,
             dir.path(),
             AccessLevel::ReadOnly,
+            false,
             false,
         )
         .unwrap();

@@ -56,13 +56,27 @@ pub fn forget_repository(runtime: Runtime<'_>, path: String) -> AppResult<()> {
 
 #[tauri::command]
 pub async fn load_graph(repo_path: String) -> AppResult<OrchestrationGraph> {
-    let root = git::repo_root(Path::new(&repo_path)).await?;
+    let root = git::workspace_root(Path::new(&repo_path)).await?;
     graph::load(&root)
+}
+
+/// The built-in roles, the app's own and this workspace's pinned ones, for the role dropdown.
+#[tauri::command]
+pub async fn list_roles(repo_path: String) -> AppResult<crate::roles::RoleList> {
+    let root = git::workspace_root(Path::new(&repo_path)).await?;
+    Ok(crate::roles::list(&root))
+}
+
+/// Saves a new role in the app's own roles folder, so it is in every workspace.
+#[tauri::command]
+pub async fn save_role(repo_path: String, role: crate::roles::Role) -> AppResult<crate::roles::RoleInfo> {
+    let root = git::workspace_root(Path::new(&repo_path)).await?;
+    crate::roles::save_new(&root, role)
 }
 
 #[tauri::command]
 pub async fn save_graph(repo_path: String, graph: OrchestrationGraph) -> AppResult<()> {
-    let root = git::repo_root(Path::new(&repo_path)).await?;
+    let root = git::workspace_root(Path::new(&repo_path)).await?;
     graph::save(&root, &graph)
 }
 
@@ -163,6 +177,13 @@ pub async fn list_worktree_files(worktree_path: String) -> AppResult<git::files:
 #[tauri::command]
 pub async fn read_worktree_file(worktree_path: String, path: String) -> AppResult<git::files::FileContent> {
     git::files::read_file(Path::new(&worktree_path), &path).await
+}
+
+/// Saves a file of a workspace: any file the All files tab lists, or a `.env` file. Paths outside the
+/// workspace and `.git` are refused.
+#[tauri::command]
+pub async fn write_worktree_file(worktree_path: String, path: String, content: String, expected_modified: Option<u64>) -> AppResult<u64> {
+    git::files::write_file(Path::new(&worktree_path), &path, content, expected_modified).await
 }
 
 /// Starts the debounced watcher for a worktree and returns its workspace id.
@@ -470,12 +491,14 @@ pub async fn start_orchestration_run(
     repo_path: String,
     root_node_id: String,
     user_goal: String,
+    unattended: Option<bool>,
 ) -> AppResult<String> {
-    let root = git::repo_root(Path::new(&repo_path)).await?;
+    // The run works in this workspace, not in the main checkout, so it never touches another workspace.
+    let root = git::workspace_root(Path::new(&repo_path)).await?;
     let topology = graph::load(&root)?;
     runtime
         .router
-        .start_run(root, topology, root_node_id, user_goal)
+        .start_run(root, topology, root_node_id, user_goal, unattended.unwrap_or(false))
         .await
 }
 
@@ -487,14 +510,14 @@ pub async fn stop_orchestration_run(runtime: Runtime<'_>, run_id: String) -> App
 /// Continues a run that was interrupted or stopped, as a new run with the earlier one's plan and task
 /// budgets. Returns the new run's id.
 #[tauri::command]
-pub async fn resume_orchestration_run(runtime: Runtime<'_>, run_id: String) -> AppResult<String> {
+pub async fn resume_orchestration_run(runtime: Runtime<'_>, run_id: String, unattended: Option<bool>) -> AppResult<String> {
     let earlier = runtime
         .db
         .run(&run_id)?
         .ok_or_else(|| AppError::msg(format!("run '{run_id}' does not exist")))?;
-    let root = git::repo_root(Path::new(&earlier.repo_path)).await?;
+    let root = git::workspace_root(Path::new(&earlier.repo_path)).await?;
     let topology = graph::load(&root)?;
-    runtime.router.resume_run(&run_id, root, topology).await
+    runtime.router.resume_run(&run_id, root, topology, unattended.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -521,8 +544,17 @@ pub async fn create_workspace(runtime: Runtime<'_>, repo_path: String) -> AppRes
 }
 
 #[tauri::command]
-pub fn get_repo_git_settings(runtime: Runtime<'_>, repo_path: String) -> AppResult<RepoGitSettings> {
-    repo_settings(&runtime.db, &repo_path)
+pub async fn get_repo_git_settings(runtime: Runtime<'_>, repo_path: String) -> AppResult<RepoGitSettings> {
+    // Settings belong to the repository. A workspace path reads its repository's settings.
+    let key = match git::repo_root(Path::new(&repo_path)).await {
+        Ok(root) if repo_settings_exist(&runtime.db, &root.to_string_lossy()) => root.to_string_lossy().into_owned(),
+        _ => repo_path,
+    };
+    repo_settings(&runtime.db, &key)
+}
+
+fn repo_settings_exist(db: &StateDb, repo_path: &str) -> bool {
+    db.repo_settings_json(repo_path).ok().flatten().is_some()
 }
 
 #[tauri::command]

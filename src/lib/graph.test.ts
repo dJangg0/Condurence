@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  defaultAgentData,
   edgePresentation,
   fromFlow,
   hasDuplicateEdge,
+  reconnectRoute,
   rootCandidates,
   toFlow,
   uniqueNodeId,
@@ -173,5 +175,42 @@ describe("authoring helpers", () => {
     const { edges } = toFlow(sample);
     expect(hasDuplicateEdge(edges, "ceo", "senior-dev", "delegates_to")).toBe(true);
     expect(hasDuplicateEdge(edges, "ceo", "senior-dev", "verifies")).toBe(false);
+  });
+});
+
+describe("reconnectRoute", () => {
+  const agent = (id: string) => ({ id, type: "agentNode" as const, position: { x: 0, y: 0 }, data: defaultAgentData(id) });
+  const route = (id: string, source: string, target: string) => ({
+    id,
+    source,
+    target,
+    data: { relationType: "delegates_to" as const, maxRetries: 3, requiresApproval: false },
+  });
+  const flow = (edges: ReturnType<typeof route>[]) =>
+    toFlow({ version: 1, defaultWorktreeStrategy: "isolated", nodes: ["ceo", "dev", "qa"].map(agent), edges }).edges;
+  const drop = (source: string, target: string, sourceHandle: string | null, targetHandle: string | null) =>
+    ({ source, target, sourceHandle, targetHandle }) as Parameters<typeof reconnectRoute>[2];
+
+  it("moves one end of a route to the port it was dropped on and keeps its identity", () => {
+    const edges = flow([route("e1", "ceo", "dev")]);
+    const moved = reconnectRoute(edges, "e1", drop("ceo", "qa", "out-0", "in-0"));
+    expect(moved[0]).toMatchObject({ id: "e1", source: "ceo", target: "qa", sourceHandle: "out-0", targetHandle: "in-0" });
+    expect(moved[0].data).toEqual(edges[0].data);
+  });
+
+  it("refuses a self-loop and leaves the topology as it was", () => {
+    const edges = flow([route("e1", "ceo", "dev")]);
+    expect(reconnectRoute(edges, "e1", drop("ceo", "ceo", "out-0", "in-0"))).toBe(edges);
+  });
+
+  it("refuses a move that would duplicate another route with the same relation", () => {
+    const edges = flow([route("e1", "ceo", "dev"), route("e2", "ceo", "qa")]);
+    expect(reconnectRoute(edges, "e1", drop("ceo", "qa", "out-0", "in-0"))).toBe(edges);
+  });
+
+  it("refuses a drop that did not land on a port, or an unknown route", () => {
+    const edges = flow([route("e1", "ceo", "dev")]);
+    expect(reconnectRoute(edges, "e1", drop("ceo", "qa", null, "in-0"))).toBe(edges);
+    expect(reconnectRoute(edges, "missing", drop("ceo", "qa", "out-0", "in-0"))).toBe(edges);
   });
 });
