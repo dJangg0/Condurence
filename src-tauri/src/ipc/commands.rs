@@ -492,13 +492,14 @@ pub async fn start_orchestration_run(
     root_node_id: String,
     user_goal: String,
     unattended: Option<bool>,
+    plan_first: Option<bool>,
 ) -> AppResult<String> {
     // The run works in this workspace, not in the main checkout, so it never touches another workspace.
     let root = git::workspace_root(Path::new(&repo_path)).await?;
     let topology = graph::load(&root)?;
     runtime
         .router
-        .start_run(root, topology, root_node_id, user_goal, unattended.unwrap_or(false))
+        .start_run_planned(root, topology, root_node_id, user_goal, unattended.unwrap_or(false), plan_first.unwrap_or(false))
         .await
 }
 

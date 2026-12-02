@@ -28,6 +28,8 @@ export type LedgerAttempt = {
   signature: string | null;
   /** The latest merge into the integration branch for this task: merged, conflict, error, and so on. */
   merge: string | null;
+  /** Output tokens the attempts on this task used so far, when the agent's CLI reports them. */
+  outputTokens: number | null;
 };
 
 export type Ledger = {
@@ -92,6 +94,7 @@ export function applyLedgerEvent(
         reason: text(payload.reason),
         signature: text(payload.signature) ?? (state === "running" ? null : previous?.signature ?? null),
         merge: previous?.merge ?? null,
+        outputTokens: previous?.outputTokens ?? null,
       };
       const attempts = previous
         ? ledger.attempts.map((attempt) => (attempt.stream === stream ? next : attempt))
@@ -114,9 +117,29 @@ export function applyLedgerEvent(
       );
       return { ...ledger, attempts };
     }
+    case "handoff": {
+      const label = text(payload.task);
+      const usage = payload.usage as Record<string, unknown> | null | undefined;
+      const output = usage ? count(usage.outputTokens) : null;
+      if (!label || output === null) return ledger;
+      const index = [...ledger.attempts].reverse().findIndex((attempt) => attempt.label === label);
+      if (index < 0) return ledger;
+      const at = ledger.attempts.length - 1 - index;
+      const attempts = ledger.attempts.map((attempt, position) =>
+        position === at ? { ...attempt, outputTokens: (attempt.outputTokens ?? 0) + output } : attempt,
+      );
+      return { ...ledger, attempts };
+    }
     default:
       return ledger;
   }
+}
+
+/** "950", "12.3k", "1.2M": a token count a person can read at a glance. */
+export function formatTokens(value: number): string {
+  if (value < 1000) return String(value);
+  if (value < 1_000_000) return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)}k`;
+  return `${(value / 1_000_000).toFixed(1)}M`;
 }
 
 /** The ledger for a whole journal, in order. Used to show a run that is already finished. */

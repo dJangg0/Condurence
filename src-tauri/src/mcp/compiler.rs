@@ -231,12 +231,6 @@ pub fn instructions(graph: &OrchestrationGraph, node: &GraphNode, repo_root: &Pa
         out.push_str("## Orchestration\n");
         if has_delegate_routes(graph, &node.id) {
             out.push_str(ROOT_DELEGATION_RULES);
-            // Only a root that really starts in plan mode is told so; other providers have no such mode.
-            if starts_in_plan_mode(graph, node) {
-                out.push_str(ROOT_PLAN_MODE_RULE);
-            } else {
-                out.push_str(ROOT_PLAN_FIRST_RULE);
-            }
             out.push_str(ROOT_DELEGATION_TAIL);
         } else {
             out.push_str("You are the root orchestrator. Decompose the user's goal into scoped tasks and summarize results for the user.\n");
@@ -262,18 +256,30 @@ pub fn add_unattended_rule(system: &mut String, graph: &OrchestrationGraph, root
     }
 }
 
-/// The root's mandate when it has a team to delegate to: the root coordinates and the team does
-/// the work. These are rules, not advice, because a root that can run commands and edit files
-/// will otherwise do small jobs itself, which skips the team and its verification.
-const ROOT_DELEGATION_RULES: &str = "You are the root orchestrator. Your team is the agents in the Topology above, and they do the work. You coordinate them.\n\
-- Any goal that changes something is delegated: code, configuration, dependencies, installs, global tools, or anything outside this repository. Use the delegate_to_* tools for that work, and do not run those commands or edit those files yourself, even when the task looks small.\n\
-- Investigations that need commands or a search of the repository are delegated too. Answer the user yourself only from files you can read or from results the team has reported.\n\
+/// The root's mandate when it has a team to delegate to. The goal is sized first, so a one-line job is
+/// not wrapped in a plan, an approval and a child agent. Work that needs the team still goes to the team,
+/// because a root that does large jobs itself skips their verification.
+const ROOT_DELEGATION_RULES: &str = "You are the root orchestrator. Your team is the agents in the Topology above. Size the goal first, and spend no more steps than it needs:\n\
+- Trivial: one command, a read, a lookup, an answer, or a small reversible edit inside this repository. Do it yourself now, with no plan, no plan_tasks and no delegation. Ask once, and only if it is destructive or cannot be undone.\n\
+- One task of real work: a feature, a fix, tests, an investigation that needs commands. Delegate it once with a delegate_to_* tool. Do not call plan_tasks for it and do not add a separate verify task.\n\
+- Several tasks, an ambiguous goal, or large destructive work: first propose a short plan in words, which team member takes each task and in what order, and ask what you need to. Once the user agrees, record it with plan_tasks and delegate each task by its id.\n\
+- Installs, global tools, dependencies and anything outside this repository are always delegated: do not run those commands yourself. Never create a task whose only purpose is to change permissions or settings files such as .claude/settings.json, because those are protected. Tell the user what to change instead.\n\
 ";
 
-const ROOT_PLAN_MODE_RULE: &str = "- You start in plan mode. Read what you need, then propose a plan: which team member takes each task, and in what order. Once the user approves it, record a multi-step plan with plan_tasks, then delegate each task by its id.\n";
+/// Added when the run was started with "Plan first": the root starts in its provider's plan mode and
+/// waits for approval before it acts, whatever the size of the goal.
+pub const ROOT_PLAN_MODE_RULE: &str = "- This run was started with Plan first. You start in plan mode: read what you need, then propose a plan of which team member takes each task and in what order, even for a small goal. Once the user approves it, record it with plan_tasks when it has two or more tasks, then delegate each task by its id.\n";
 
-/// For a root whose provider has no plan mode: the same plan-then-approve flow, asked for in words.
-const ROOT_PLAN_FIRST_RULE: &str = "- Before you delegate, read what you need, then propose a plan: which team member takes each task, and in what order. Once the user approves it, record a multi-step plan with plan_tasks, then delegate each task by its id.\n";
+/// For a provider with no plan mode: the same Plan first flow, asked for in words.
+pub const ROOT_PLAN_FIRST_WORDS_RULE: &str = "- This run was started with Plan first. Before you act, even on a small goal, read what you need and propose a plan of which team member takes each task and in what order. Wait for the user to approve it, then record it with plan_tasks when it has two or more tasks and delegate each task by its id.\n";
+
+/// Adds the Plan first rule to a root that has a team: provider plan mode where there is one, words otherwise.
+pub fn add_plan_first_rule(system: &mut String, graph: &OrchestrationGraph, root: &GraphNode) {
+    if !has_delegate_routes(graph, &root.id) {
+        return;
+    }
+    system.push_str(if starts_in_plan_mode(graph, root) { ROOT_PLAN_MODE_RULE } else { ROOT_PLAN_FIRST_WORDS_RULE });
+}
 
 /// Added to the root's instructions when the run is unattended. Delegated agents then run commands
 /// without asking, and nobody is there to answer a question once they start, so the root asks first.
@@ -293,7 +299,7 @@ fn has_delegate_routes(graph: &OrchestrationGraph, node_id: &str) -> bool {
         .any(|edge| edge.source == node_id && edge.data.relation_type == RelationType::DelegatesTo)
 }
 
-/// The CEO starts in plan mode: a root with a team to delegate to, on a provider with a plan mode. It
+/// Whether this root can start in plan mode, used when the run is started with Plan first: a root with a team to delegate to, on a provider with a plan mode. It
 /// proposes its plan and waits for the user's approval before it acts, so delegation waits on that
 /// approval too. A root with no team is a single agent and starts as it always did. Claude uses its
 /// `--permission-mode plan`, and Antigravity (`agy`) its `--mode plan`, as its own help lists. Codex
@@ -869,11 +875,14 @@ mod tests {
         let graph = default_graph();
         let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
         let text = instructions(&graph, ceo, Path::new("/repo"), false);
-        assert!(text.contains("Any goal that changes something is delegated"), "{text}");
-        assert!(text.contains("do not run those commands or edit those files yourself"), "{text}");
+        assert!(text.contains("Size the goal first"), "{text}");
+        assert!(text.contains("Do it yourself now, with no plan"), "{text}");
+        assert!(text.contains("Delegate it once with a delegate_to_* tool"), "{text}");
         // The case that went wrong: a global install is outside the repo, but still goes to the team.
-        assert!(text.contains("installs, global tools, or anything outside this repository"), "{text}");
-        assert!(text.contains("You start in plan mode"), "{text}");
+        assert!(text.contains("Installs, global tools, dependencies and anything outside this repository are always delegated"), "{text}");
+        assert!(text.contains("never create a task whose only purpose is to change permissions") || text.contains("Never create a task whose only purpose is to change permissions"), "{text}");
+        // Plan mode is a choice made when the run starts, not the default.
+        assert!(!text.contains("You start in plan mode"), "{text}");
         assert!(!text.contains("Decompose the user's goal into scoped tasks and summarize"), "{text}");
     }
 
@@ -887,7 +896,11 @@ mod tests {
             assert!(!starts_in_plan_mode(&graph, ceo), "{provider:?}");
             let text = instructions(&graph, ceo, Path::new("/repo"), false);
             assert!(!text.contains("You start in plan mode"), "{provider:?}: {text}");
-            assert!(text.contains("propose a plan"), "{provider:?}: {text}");
+            assert!(text.contains("propose a short plan in words"), "{provider:?}: {text}");
+            let mut planned = text.clone();
+            add_plan_first_rule(&mut planned, &graph, ceo);
+            assert!(planned.contains("started with Plan first. Before you act"), "{provider:?}: {planned}");
+            assert!(!planned.contains("You start in plan mode"), "{provider:?}: {planned}");
             assert!(text.contains("Summarize each delegated result"), "{provider:?}: {text}");
         }
     }
@@ -899,7 +912,9 @@ mod tests {
         ceo.data.provider = AgentProvider::Gemini;
         let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap().clone();
         assert!(starts_in_plan_mode(&graph, &ceo));
-        let text = instructions(&graph, &ceo, Path::new("/repo"), false);
+        let mut text = instructions(&graph, &ceo, Path::new("/repo"), false);
+        assert!(!text.contains("You start in plan mode"), "{text}");
+        add_plan_first_rule(&mut text, &graph, &ceo);
         assert!(text.contains("You start in plan mode"), "{text}");
 
         let dir = tempfile::tempdir().unwrap();
@@ -928,7 +943,7 @@ mod tests {
         graph.edges.clear();
         let ceo = graph.nodes.iter().find(|n| n.id == "ceo").unwrap();
         let text = instructions(&graph, ceo, Path::new("/repo"), false);
-        assert!(!text.contains("Any goal that changes something is delegated"), "{text}");
+        assert!(!text.contains("Size the goal first"), "{text}");
         assert!(text.contains("You are the root orchestrator."), "{text}");
     }
 

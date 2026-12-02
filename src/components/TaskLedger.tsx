@@ -1,4 +1,4 @@
-import type { Ledger } from "../lib/ledger";
+import { formatTokens, type Ledger } from "../lib/ledger";
 
 const STATE_TONE: Record<string, string> = {
   pending: "text-zinc-400",
@@ -59,6 +59,9 @@ export function TaskLedger({ ledger, nameOf }: { ledger: Ledger; nameOf: (nodeId
                 <div className="mt-0.5 text-zinc-500">
                   {attempt.from ? `${nameOf(attempt.from)} → ` : ""}
                   {attempt.to ? nameOf(attempt.to) : ""}
+                  {attempt.outputTokens !== null ? (
+                    <span className="ml-2 text-zinc-400" title="Output tokens used by this attempt">· {formatTokens(attempt.outputTokens)} out</span>
+                  ) : null}
                   {attempt.merge ? (
                     <span className={`ml-2 ${MERGE_TONE[attempt.merge] ?? "text-zinc-400"}`}>· merge {attempt.merge}</span>
                   ) : null}

@@ -204,3 +204,24 @@ export function reconnectRoute(edges: RoutingFlowEdge[], edgeId: string, connect
     candidate.id === edgeId ? { ...candidate, source, target, sourceHandle, targetHandle } : candidate,
   );
 }
+
+/** Settings that are valid but cost a lot or cannot do what the agent's name promises. Shown, never blocking. */
+export function nodeWarnings(data: AgentNodeData): string[] {
+  const warnings: string[] = [];
+  if (data.effort === "max" || data.effort === "ultra" || data.effort === "xhigh") {
+    warnings.push(
+      `Effort "${data.effort}" can spend tens of thousands of output tokens thinking before the first edit. "medium" or "high" is usually enough, and it counts against your plan limit on every attempt, including ones a stop cuts off.`,
+    );
+  }
+  if (isReadOnlyChecker(data)) {
+    warnings.push(
+      'This agent looks like a checker but is read-only, so it cannot run a shell command and every "run the tests" task comes back blocked. Set access to "Run checks, no edits".',
+    );
+  }
+  return warnings;
+}
+
+/** An agent that looks like a checker (debugger, QA, tester) but is read-only, so it cannot run the checks. */
+export function isReadOnlyChecker(data: AgentNodeData): boolean {
+  return data.access === "read-only" && /debug|qa|test|verif/i.test(`${data.name} ${data.role}`);
+}
