@@ -51,6 +51,9 @@ pub struct Recovered {
     pub streams: Vec<RestoredStream>,
     /// Labels of attempts that were cut off and not charged.
     pub cut_off: Vec<String>,
+    /// What a cut-off attempt had done when it was stopped: its changed files and the end of its own account,
+    /// by task label. Lets the next CEO continue from the edits instead of starting over.
+    pub cut_off_progress: Vec<(String, String)>,
     /// What the team reported, oldest first.
     pub handoffs: Vec<Handoff>,
     /// Whether this run merged isolated work onto its own integration branch.
@@ -130,6 +133,12 @@ fn handoffs_from(list: &Value) -> Vec<Handoff> {
         .unwrap_or_default()
 }
 
+/// The signature the router journals for an attempt a provider usage limit cut short.
+pub const LIMIT_SIGNATURE: &str = "usage limit reached";
+
+/// How much of a stopped agent's own account is carried into the resume brief.
+const PROGRESS_ACCOUNT_CHARS: usize = 600;
+
 /// Rebuilds a run's plan, task streams and history from its whole journal, oldest event first.
 pub fn rebuild(events: &[RunEvent]) -> Recovered {
     let mut plan: Vec<PlannedTask> = Vec::new();
@@ -152,7 +161,18 @@ pub fn rebuild(events: &[RunEvent]) -> Recovered {
             }
             "merge" => {}
             "handoff" => {
-                if payload["status"] != "cancelled" {
+                if payload["status"] == "cancelled" {
+                    let stat = text(&payload["diffStat"]);
+                    let account = text(&payload["summary"]);
+                    let account: String = {
+                        let trimmed = account.trim();
+                        let count = trimmed.chars().count();
+                        trimmed.chars().skip(count.saturating_sub(PROGRESS_ACCOUNT_CHARS)).collect()
+                    };
+                    if !stat.trim().is_empty() || !account.is_empty() {
+                        recovered.cut_off_progress.push((text(&payload["task"]), format!("{}\u{0}{account}", stat.trim())));
+                    }
+                } else {
                     recovered.handoffs.push(Handoff {
                         from: text(&payload["from"]),
                         to: text(&payload["to"]),
@@ -200,6 +220,12 @@ pub fn rebuild(events: &[RunEvent]) -> Recovered {
                         "cancelled" => {
                             building.stream.attempts = building.stream.attempts.saturating_sub(1);
                             recovered.cut_off.push(label.clone());
+                            task_state = PlanState::Pending;
+                        }
+                        // A provider usage limit was given back when it happened, so a resume gives it back too and
+                        // does not count it, or let a second limit look like a repeated failure that stalls the task.
+                        _ if payload["signature"] == LIMIT_SIGNATURE => {
+                            building.stream.attempts = building.stream.attempts.saturating_sub(1);
                             task_state = PlanState::Pending;
                         }
                         _ => settle_attempt(&mut building.stream, status == "completed", payload["signature"].as_str()),
@@ -311,6 +337,10 @@ fn recent_handoffs(handoffs: &[Handoff]) -> &[Handoff] {
     &handoffs[handoffs.len().saturating_sub(MAX_HANDOFFS)..]
 }
 
+fn indent(text: &str) -> String {
+    text.lines().map(|line| format!("  > {line}")).collect::<Vec<_>>().join("\n")
+}
+
 /// The new root's first message: the goal, and what the run had done by the time it stopped. The root's
 /// own conversation is not carried over, so this is all it knows of the run so far.
 pub fn brief(goal: &str, recovered: &Recovered) -> String {
@@ -360,8 +390,17 @@ fn brief_within(goal: &str, recovered: &Recovered, max_chars: usize) -> String {
         out.push_str("\n## Cut off when the run stopped\n");
         for label in &recovered.cut_off {
             out.push_str(&format!(
-                "- {label}: an agent was working on it. Its work was not kept, and the attempt was not counted. Delegate it again.\n"
+                "- {label}: an agent was working on it. The attempt was not counted. Edits it made in a shared worktree are still there, so look at `git status` and `git diff` first. Delegate it again only for what is missing, and tell the agent to build on those edits instead of starting over.\n"
             ));
+            if let Some((_, progress)) = recovered.cut_off_progress.iter().rev().find(|(task, _)| task == label) {
+                let (stat, account) = progress.split_once('\u{0}').unwrap_or((progress.as_str(), ""));
+                if !stat.is_empty() {
+                    out.push_str(&format!("  Changed when it was stopped:\n{}\n", indent(stat)));
+                }
+                if !account.is_empty() {
+                    out.push_str(&format!("  The end of its own account:\n{}\n", indent(account)));
+                }
+            }
         }
     }
 
@@ -494,6 +533,32 @@ mod tests {
         assert_eq!(rebuilt.last_signature.as_deref(), Some("gate:test:exit#:boom"));
         assert_eq!(recovered.plan[0].state, PlanState::Stalled);
         assert!(recovered.cut_off.is_empty());
+    }
+
+    #[test]
+    fn a_usage_limit_attempt_is_not_charged_or_stalled_after_a_resume() {
+        let limited = |attempt| settled("e1#a", "a", "open", attempt, "failed", Some(LIMIT_SIGNATURE));
+        let recovered = rebuild(&journal(vec![
+            plan_event(),
+            running("e1#a", "a", 1),
+            limited(1),
+            running("e1#a", "a", 1),
+            limited(1),
+        ]));
+        // Both attempts were given back, so the stream has nothing charged and nothing to carry.
+        assert!(recovered.streams.is_empty());
+        assert_eq!(recovered.plan[0].state, PlanState::Pending);
+    }
+
+    #[test]
+    fn a_cut_off_attempt_carries_what_it_had_done_into_the_brief() {
+        let mut stopped = handoff_event("senior-dev", "a", 1, "cancelled", "wrote the schema, was adding tests");
+        stopped.1["diffStat"] = json!("db/schema.sql | 12 ++++");
+        let cut = rebuild(&journal(vec![plan_event(), running("e1#a", "a", 1), stopped]));
+        let text = brief("ship", &cut);
+        assert!(text.contains("Changed when it was stopped:\n  > db/schema.sql | 12 ++++"), "{text}");
+        assert!(text.contains("The end of its own account:\n  > wrote the schema, was adding tests"), "{text}");
+        assert!(text.contains("build on those edits"), "{text}");
     }
 
     #[test]

@@ -1140,6 +1140,54 @@ async fn a_retry_is_told_what_the_previous_attempt_ran_into() {
     assert!(handoffs[1].payload["prompt"].as_str().unwrap().contains("expected a farewell"));
 }
 
+/// Two live runs of one workspace would edit the same files with two orchestrators, so the second is refused
+/// while the first is active, and allowed again once it has been stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_live_run_in_the_same_workspace_is_refused() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+    let repo = make_repo(tmp.path(), "duplicate");
+
+    let first = harness
+        .router
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "DELEGATE=1 SLOW add a greeting".into(), false)
+        .await
+        .expect("the first run starts");
+    let second = harness
+        .router
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "DELEGATE=1 SLOW add a greeting".into(), false)
+        .await;
+    let message = second.unwrap_err().to_string();
+    assert!(message.contains("already active") && message.contains(&first), "{message}");
+
+    harness.router.stop_run(&first).await.expect("stop should succeed");
+    let third = harness
+        .router
+        .start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "DELEGATE=1 SLOW add a greeting".into(), false)
+        .await
+        .expect("a new run may start once the first is stopped");
+    harness.router.stop_run(&third).await.expect("stop should succeed");
+}
+
+/// The claim on a workspace is taken atomically, so two starts at the same moment cannot both succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_simultaneous_starts_in_one_workspace_admit_only_one() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = install_fake_provider(tmp.path());
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+    let repo = make_repo(tmp.path(), "race");
+    let start = || harness.router.start_run(repo.clone(), two_node_graph(3, false), "ceo".into(), "DELEGATE=1 SLOW add a greeting".into(), false);
+    let (a, b) = tokio::join!(start(), start());
+    assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "exactly one start wins: {a:?} / {b:?}");
+    let winner = a.or(b).unwrap();
+    harness.router.stop_run(&winner).await.expect("stop should succeed");
+}
+
 /// A run that was stopped can be continued. Task `a` was accepted and task `b` was running when the run
 /// was stopped. The new run starts with the same plan, so `a` cannot be done again. `b`'s cut-off attempt
 /// is given back, so `b` starts at attempt 1. The new root is told what was done, and its isolated agents
@@ -1189,7 +1237,8 @@ async fn a_stopped_run_resumes_with_its_plan_its_budgets_and_its_accepted_work()
 
     // A run can be continued once, and one that is running cannot be continued at all.
     let again = harness.router.resume_run(&first_run, repo.clone(), two_node_graph(3, false), false).await;
-    assert!(again.unwrap_err().to_string().contains("already been resumed"));
+    // The workspace is held by the live resume, so a second one is refused for that, before its record is checked.
+    assert!(again.unwrap_err().to_string().contains("already active"));
     let live = harness.router.resume_run(&second_run, repo.clone(), two_node_graph(3, false), false).await;
     assert!(live.unwrap_err().to_string().contains("interrupted or stopped"));
 
@@ -1474,14 +1523,37 @@ async fn a_codex_ceo_delegates_through_the_bridge() {
     assert!(landed.contains("greeting: hello, world"), "the developer's work reached the integration branch: {landed}");
 }
 
-/// An Antigravity orchestrator: it finds the bridge in its ephemeral HOME, and it is launched in its own
-/// plan mode (`--mode plan`), which is what Claude's plan mode is for an orchestrator with a team.
+/// Plan first is chosen when the run starts: the Antigravity root is launched in its own plan mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_antigravity_ceo_delegates_through_the_bridge_in_plan_mode() {
+async fn plan_first_starts_an_antigravity_ceo_in_plan_mode() {
+    let _serial = HARNESS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = install_fake_cli(dir.path(), "agy");
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db, &cli);
+    let repo = make_repo(dir.path(), "plan-first");
+    let mut graph = two_node_graph(3, false);
+    for node in graph.nodes.iter_mut() {
+        node.data.provider = AgentProvider::Gemini;
+    }
+    harness
+        .router
+        .start_run_planned(repo.clone(), graph, "ceo".into(), "DELEGATE=1 add a greeting".into(), false, true)
+        .await
+        .expect("run should start");
+    let log = read_root_log(&repo, "root").await;
+    let argv: Vec<String> = log["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+    assert!(argv.windows(2).any(|pair| pair == ["--mode", "plan"]), "Plan first starts in plan mode: {argv:?}");
+}
+
+/// An Antigravity orchestrator: it finds the bridge in its ephemeral HOME. It is launched in its own plan mode
+/// (`--mode plan`) only when the run is started with Plan first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_ceo_delegates_through_the_bridge_without_plan_mode_by_default() {
     let _serial = HARNESS.lock().await;
     let run = delegate_with(AgentProvider::Gemini, "agy", "DELEGATE=1 add a greeting").await;
     assert!(run.tools.contains(&"delegate_to_senior-dev".to_string()), "the bridge was found in its HOME: {:?}", run.tools);
-    assert!(run.argv.windows(2).any(|pair| pair == ["--mode", "plan"]), "the orchestrator starts in plan mode: {:?}", run.argv);
+    assert!(!run.argv.windows(2).any(|pair| pair == ["--mode", "plan"]), "plan mode is opt-in (Plan first): {:?}", run.argv);
     let (error, parsed, text) = &run.results[0];
     assert!(!error, "{text}");
     assert_eq!(parsed["status"], "completed", "{text}");

@@ -593,6 +593,9 @@ pub struct RunContext {
     /// Instances of each node that are running right now. A node can fan out into several.
     running: DashMap<String, u32>,
     approvals: DashMap<String, Vec<oneshot::Sender<bool>>>,
+    /// Providers whose usage limit was hit during this run, with the provider's own notice. Delegating to an
+    /// agent on one of them is refused until the run is resumed, because the next attempt would hit the same wall.
+    limited: DashMap<String, String>,
 }
 
 impl RunContext {
@@ -630,7 +633,18 @@ impl RunContext {
             instance_counters: DashMap::new(),
             running: DashMap::new(),
             approvals: DashMap::new(),
+            limited: DashMap::new(),
         }
+    }
+
+    /// The refusal for a delegation to an agent whose provider has hit its usage limit in this run.
+    fn limit_refusal(&self, provider: crate::graph::AgentProvider) -> Option<String> {
+        self.limited.get(&format!("{provider:?}")).map(|notice| {
+            format!(
+                "{provider:?}'s usage limit was reached in this run (\"{}\"), so this agent cannot run now. Do not retry. Tell the user, say what is already delivered, and stop. Work on other providers is unaffected, and the run can be resumed once the limit resets.",
+                notice.value()
+            )
+        })
     }
 
     /// The running instance that a new agent in `worktree` would collide with, if any. Callers
@@ -720,18 +734,22 @@ impl RunContext {
         delegation: bool,
     ) -> AppResult<u32> {
         {
-            let plan = lock(&self.plan);
-            // Only handing out work follows the plan. A verification or an escalation is not a planned
-            // task, so it is not asked for a task id from the plan.
+            let mut plan = lock(&self.plan);
+            // Only handing out work follows the plan, and only its order: a task waits for the tasks it
+            // depends on. A task the plan does not list yet is added to it as it starts, and a call with no
+            // id is not part of the plan. Refusing either only cost the caller a turn to re-plan.
             if delegation && !plan.is_empty() {
-                match task_id {
-                    None => crate::error::bail!(
-                        "this run has a plan, so name the task with a task_id from the plan"
-                    ),
-                    Some(id) => {
-                        if let Some(reason) = plan_blocker(&plan, id) {
-                            crate::error::bail!("{reason}");
-                        }
+                if let Some(id) = task_id {
+                    if !plan.iter().any(|task| task.id == id) {
+                        plan.push(PlannedTask {
+                            id: id.to_string(),
+                            title: excerpt(label, MAX_PLAN_TITLE_CHARS),
+                            depends_on: Vec::new(),
+                            state: PlanState::Pending,
+                        });
+                    }
+                    if let Some(reason) = plan_blocker(&plan, id) {
+                        crate::error::bail!("{reason}");
                     }
                 }
             }
@@ -842,6 +860,8 @@ struct Finished {
     worktree: Option<PathBuf>,
     session_id: Option<String>,
     others_running: bool,
+    /// Tokens the attempt used, when its CLI reports them (Claude's stream-json result line).
+    usage: Option<Value>,
 }
 
 /// A started agent: its session, and what is needed to judge it and clean up after it.
@@ -867,6 +887,24 @@ pub struct Router {
     /// Executable that serves `--mcp-bridge` for provider CLIs. The app passes itself.
     bridge_exe: PathBuf,
     runs: DashMap<String, Arc<RunContext>>,
+    /// The live run of each workspace, claimed atomically so two starts cannot both pass the check.
+    workspaces: Arc<DashMap<PathBuf, String>>,
+}
+
+/// Holds a workspace's claim while a run is being set up, and gives it back if setup fails.
+struct WorkspaceClaim {
+    workspaces: Arc<DashMap<PathBuf, String>>,
+    root: PathBuf,
+    run_id: String,
+    armed: bool,
+}
+
+impl Drop for WorkspaceClaim {
+    fn drop(&mut self) {
+        if self.armed {
+            self.workspaces.remove_if(&self.root, |_, id| *id == self.run_id);
+        }
+    }
 }
 
 impl Router {
@@ -886,6 +924,7 @@ impl Router {
             port,
             bridge_exe,
             runs: DashMap::new(),
+            workspaces: Arc::new(DashMap::new()),
         }
     }
 
@@ -1072,7 +1111,9 @@ impl Router {
         // An isolated agent has its own worktree, so it never collides with anything.
         // A verifying agent installs and builds, so it does not share a worktree with a writer.
         let writes = target.data.access != AccessLevel::ReadOnly;
-        let admission = run.admit(Admission {
+        let admission = match run.limit_refusal(target.data.provider) {
+            Some(reason) => Err(AppError::msg(reason)),
+            None => run.admit(Admission {
             target: target_id,
             stream_name: &stream_name,
             task_id: task_id.as_deref(),
@@ -1083,7 +1124,8 @@ impl Router {
             shared: target.data.worktree_mode == WorktreeMode::Shared,
             writes,
             delegation: relation == RelationType::DelegatesTo,
-        });
+            }),
+        };
         let admitted = match admission {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -1174,6 +1216,7 @@ impl Router {
                         worktree: None,
                         session_id: None,
                         others_running,
+                        usage: None,
                     },
                 ));
             }
@@ -1247,9 +1290,11 @@ impl Router {
             );
         }
         attempt_guard.settled = true;
+        let usage = result_usage(&strip_ansi(&session.history()));
         Ok(self.conclude_attempt(
             &info,
             Finished {
+                usage,
                 outcome,
                 gate_results,
                 merge_state,
@@ -1339,16 +1384,27 @@ impl Router {
     /// the card, and the result the caller reads. Every admitted attempt that starts ends here, so a
     /// launch that failed is settled exactly like an agent that did.
     fn conclude_attempt(&self, info: &AttemptInfo<'_>, done: Finished) -> String {
-        let Finished { outcome, gate_results, merge_state, stat, worktree, session_id, others_running } = done;
+        let Finished { mut outcome, gate_results, merge_state, stat, worktree, session_id, others_running, usage } = done;
         let run = info.run;
         let target_id = info.target_id;
-        // Settle the task. A pass closes a named task, and a failure that repeats the last one stalls it.
-        let signature = attempt_signature(&outcome, &gate_results);
-        if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
-            settle_attempt(&mut stream, outcome.status == "completed", signature.as_deref());
-            stream.last_failure = failure_evidence(info.attempt, &outcome);
+        // A provider's usage limit is not a failure of the task: another attempt now would hit it again, and
+        // the same attempt later is a fair one. So it is given back, not counted, and the caller is told to wait.
+        let limit = (outcome.status != "completed").then(|| usage_limit_notice(&outcome)).flatten();
+        if let Some(notice) = &limit {
+            if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
+                give_back_for_limit(&mut stream, &mut outcome, notice);
+            }
+            if let Some(node) = run.graph.nodes.iter().find(|node| node.id == target_id) {
+                run.limited.insert(format!("{:?}", node.data.provider), notice.clone());
+            }
         }
-        {
+        // Settle the task. A pass closes a named task, and a failure that repeats the last one stalls it.
+        let signature = if limit.is_some() { Some(resume::LIMIT_SIGNATURE.to_string()) } else { attempt_signature(&outcome, &gate_results) };
+        if limit.is_none() {
+            if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
+                settle_attempt(&mut stream, outcome.status == "completed", signature.as_deref());
+                stream.last_failure = failure_evidence(info.attempt, &outcome);
+            }
             let mut failures = run.edge_failures.entry(edge_of_stream(info.stream_name).to_string()).or_insert(0);
             if outcome.status == "completed" {
                 *failures = 0;
@@ -1420,6 +1476,7 @@ impl Router {
                 "gates": gate_summary,
                 "report": outcome.detail,
                 "diffStat": stat,
+                "usage": usage,
             }),
         );
 
@@ -1438,6 +1495,7 @@ impl Router {
             "openQuestions": outcome.detail.open_questions,
             "merge": merge_state,
             "diffStat": stat,
+            "usage": usage,
             "worktree": worktree.as_ref().map(|path| path.to_string_lossy()),
             "sessionId": session_id,
         })
@@ -1730,8 +1788,10 @@ impl Router {
         loop {
             tokio::select! {
                 _ = run.cancel.cancelled() => {
+                    // A report the agent had already sent when Stop landed is kept as its account of the work.
+                    let sent = report.take().or_else(|| if report_open { report_rx.try_recv().ok() } else { None });
                     self.terminate(session).await;
-                    return resolve_outcome(None, session.exit_code(), true, &session.history(), None);
+                    return resolve_outcome_cancelled(sent, session.exit_code(), &session.history());
                 }
                 received = &mut report_rx, if report_open => {
                     report_open = false;
@@ -1807,7 +1867,21 @@ impl Router {
         goal: String,
         unattended: bool,
     ) -> AppResult<String> {
-        self.launch_run(repo_root, graph, root_node_id, goal, None, unattended).await
+        self.launch_run(repo_root, graph, root_node_id, goal, None, unattended, false).await
+    }
+
+    /// [`Router::start_run`] with "Plan first": the root starts in its provider's plan mode, or is asked for a
+    /// plan in words, and waits for approval before it acts, whatever the size of the goal.
+    pub async fn start_run_planned(
+        self: &Arc<Self>,
+        repo_root: PathBuf,
+        graph: OrchestrationGraph,
+        root_node_id: String,
+        goal: String,
+        unattended: bool,
+        plan_first: bool,
+    ) -> AppResult<String> {
+        self.launch_run(repo_root, graph, root_node_id, goal, None, unattended, plan_first).await
     }
 
     /// Starts a new run that continues `earlier_run_id`, a run that was interrupted or stopped. The new
@@ -1842,7 +1916,8 @@ impl Router {
             recovered,
             integration_base,
         };
-        self.launch_run(repo_root, graph, earlier.root_node_id, earlier.goal, Some(resume), unattended).await
+        // A resumed run restores its plan, so it never asks for a second approval of it.
+        self.launch_run(repo_root, graph, earlier.root_node_id, earlier.goal, Some(resume), unattended, false).await
     }
 
     /// The commit a resumed run's integration branch should start from, so the work the earlier run
@@ -1890,6 +1965,7 @@ impl Router {
         goal: String,
         resume: Option<Resume>,
         unattended: bool,
+        plan_first: bool,
     ) -> AppResult<String> {
         let goal = goal.trim().to_string();
         if goal.is_empty() {
@@ -1902,11 +1978,25 @@ impl Router {
             .cloned()
             .ok_or_else(|| AppError::msg(format!("root node '{root_node_id}' does not exist")))?;
 
+        // Two live runs of one workspace would edit the same files with two orchestrators, and cost twice.
+        // The claim is taken atomically, and a resume takes it too, so it cannot start beside a live run.
+        let run_id = Uuid::new_v4().to_string();
+        let mut claim = match self.workspaces.entry(repo_root.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(live) => {
+                crate::error::bail!(
+                    "run '{}' is already active in this workspace. Stop it first, or wait for it to finish.",
+                    live.get()
+                );
+            }
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(run_id.clone());
+                WorkspaceClaim { workspaces: self.workspaces.clone(), root: repo_root.clone(), run_id: run_id.clone(), armed: true }
+            }
+        };
         // Read before anything is recorded, so a broken gates file refuses the run outright.
         let gates = gates::load(&repo_root)?;
         // A role that is missing, or skills that cannot be found, refuse the run here and not halfway through it.
         crate::roles::check_graph(&repo_root, &graph)?;
-        let run_id = Uuid::new_v4().to_string();
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let mut context = RunContext::new(
             run_id.clone(),
@@ -1954,16 +2044,21 @@ impl Router {
         // Registered before the root starts: its bridge can connect the moment it is up, and an
         // unknown run is refused with 401.
         self.runs.insert(run_id.clone(), run.clone());
+        // From here the run's end releases the workspace, not this claim.
+        claim.armed = false;
 
         let mut system = compiler::instructions(&run.graph, &root, &run.repo_root, false);
         if run.unattended {
             compiler::add_unattended_rule(&mut system, &run.graph, &root);
         }
+        if plan_first {
+            compiler::add_plan_first_rule(&mut system, &run.graph, &root);
+        }
         let prompt = match &resume {
             Some(resume) => resume::brief(&goal, &resume.recovered),
             None => format!("# Goal\n{goal}"),
         };
-        let plan = compiler::starts_in_plan_mode(&run.graph, &root);
+        let plan = plan_first && compiler::starts_in_plan_mode(&run.graph, &root);
         let launched = self
             .build_invocation(&run, &root, Mode::Interactive, &system, &prompt, &root_instance.id, plan)
             .and_then(|invocation| self.spawn_session(&run, &root_instance, invocation, &repo_root));
@@ -1972,6 +2067,7 @@ impl Router {
             Err(e) => {
                 // Nothing is running, so the run must not linger as live or leave its token files.
                 self.runs.remove(&run_id);
+                self.workspaces.remove_if(&repo_root, |_, id| *id == run_id);
                 let _ = self.db.finish_run(&run_id, "failed", now_ms());
                 let _ = std::fs::remove_dir_all(&run.run_dir);
                 return Err(e);
@@ -1992,6 +2088,7 @@ impl Router {
             // The root exiting ends the run, so it leaves the active set: its token stops
             // authorizing requests and a later stop cannot overwrite the outcome. A run that was
             // stopped has already been removed, and its recorded status is left alone.
+            router.workspaces.remove_if(&run.repo_root, |_, id| *id == run.run_id);
             if router.runs.remove(&run.run_id).is_some() {
                 let _ = router.db.finish_run(&run.run_id, "finished", now_ms());
             }
@@ -2011,6 +2108,7 @@ impl Router {
             };
         };
         run.cancel.cancel();
+        self.workspaces.remove_if(&run.repo_root, |_, id| *id == run.run_id);
 
         let mut session_ids = Vec::new();
         for entry in run.instances.iter() {
@@ -2193,6 +2291,17 @@ pub struct Outcome {
     pub detail: ReportDetail,
 }
 
+/// A stopped attempt is always `cancelled`, so it is not charged or settled. If the agent had already
+/// reported, its own account is kept, so the journal and the resume brief say what it had done.
+fn resolve_outcome_cancelled(report: Option<Report>, exit_code: Option<i32>, history: &str) -> Outcome {
+    let mut outcome = resolve_outcome(None, exit_code, true, history, None);
+    if let Some(report) = report {
+        outcome.summary = report.summary;
+        outcome.detail = report.detail;
+    }
+    outcome
+}
+
 /// Pure outcome resolution: an explicit report wins, otherwise the exit code decides.
 /// Output is taken from the stream-json result line when present, else from the tail.
 fn resolve_outcome(
@@ -2248,6 +2357,30 @@ fn resolve_outcome(
         headline,
         detail: ReportDetail::default(),
     }
+}
+
+/// A usage limit is the account's, not the task's: the attempt is given back uncounted, its failure
+/// evidence is dropped, and the caller is told to stop and report instead of retrying.
+fn give_back_for_limit(stream: &mut TaskStream, outcome: &mut Outcome, notice: &str) {
+    stream.attempts = stream.attempts.saturating_sub(1);
+    stream.last_failure = None;
+    outcome.summary = format!(
+        "The provider's usage limit was reached: \"{notice}\". This is not a failure of the task, and its attempt was not counted. Do not retry or re-plan it now. Tell the user the limit was reached and when it resets, say what is already delivered, and stop.\n\n{}",
+        outcome.summary
+    );
+}
+
+/// The line in a failed attempt's output where the provider says its usage limit was reached, such as
+/// "You've hit your 5-hour limit · resets 7:40am". Such an attempt failed because of the account, not the task.
+fn usage_limit_notice(outcome: &Outcome) -> Option<String> {
+    let text = format!("{}\n{}", outcome.summary, outcome.headline);
+    text.lines().map(str::trim).find(|line| {
+        let lower = line.to_lowercase();
+        // A short line that is the provider's own notice, not a task's output that mentions a limit.
+        lower.len() < 160
+            && (lower.starts_with("you've hit your") || lower.starts_with("you have hit your") || lower.starts_with("usage limit reached"))
+            && lower.contains("limit")
+    }).map(str::to_string)
 }
 
 /// Longest account of a failed attempt that a retry is shown.
@@ -2651,6 +2784,32 @@ fn stream_result(clean: &str) -> Option<String> {
     None
 }
 
+/// The tokens an attempt used, from the CLI's own `result` line: input, output and cache counts, and the cost
+/// when the CLI states it. `None` for a CLI that does not print them.
+fn result_usage(clean: &str) -> Option<Value> {
+    for line in clean.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if value.get("type").and_then(Value::as_str) != Some("result") {
+            continue;
+        }
+        let usage = value.get("usage")?;
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        return Some(json!({
+            "inputTokens": count("input_tokens"),
+            "outputTokens": count("output_tokens"),
+            "cacheReadTokens": count("cache_read_input_tokens"),
+            "cacheWriteTokens": count("cache_creation_input_tokens"),
+            "costUsd": value.get("total_cost_usd").and_then(Value::as_f64),
+            "turns": value.get("num_turns").and_then(Value::as_u64),
+        }));
+    }
+    None
+}
+
 fn excerpt_tail(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -2911,14 +3070,95 @@ mod tests {
     }
 
     #[test]
-    fn only_a_delegation_has_to_come_from_the_plan() {
+    fn a_report_sent_before_stop_is_kept_but_the_attempt_stays_cancelled() {
+        let report = Report { status: "completed".into(), summary: "Added the schema.".into(), detail: ReportDetail::default() };
+        let kept = resolve_outcome_cancelled(Some(report), None, "tail");
+        assert_eq!(kept.status, "cancelled");
+        assert_eq!(kept.summary, "Added the schema.");
+        assert_eq!(resolve_outcome_cancelled(None, None, "tail").summary, "tail");
+    }
+
+    #[test]
+    fn an_attempts_tokens_are_read_from_the_result_line() {
+        let log = "noise\n{\"type\":\"assistant\"}\n{\"type\":\"result\",\"result\":\"ok\",\"num_turns\":7,\"total_cost_usd\":0.42,\"usage\":{\"input_tokens\":10,\"output_tokens\":2500,\"cache_read_input_tokens\":90000,\"cache_creation_input_tokens\":300}}\n";
+        let usage = result_usage(log).unwrap();
+        assert_eq!(usage["outputTokens"], 2500);
+        assert_eq!(usage["cacheReadTokens"], 90000);
+        assert_eq!(usage["turns"], 7);
+        assert_eq!(result_usage("no json here"), None);
+        assert_eq!(result_usage("{\"type\":\"result\",\"result\":\"ok\"}"), None);
+    }
+
+    #[test]
+    fn a_usage_limit_gives_the_attempt_back_and_tells_the_caller_to_stop() {
+        let mut stream = TaskStream::new(true);
+        stream.attempts = 2;
+        stream.last_failure = Some("old".into());
+        let mut outcome = Outcome {
+            status: "failed".into(),
+            exit_code: Some(1),
+            summary: "partial work".into(),
+            headline: String::new(),
+            detail: ReportDetail::default(),
+        };
+        give_back_for_limit(&mut stream, &mut outcome, "You've hit your 5-hour limit");
+        assert_eq!(stream.attempts, 1, "the attempt is not counted");
+        assert_eq!(stream.last_failure, None);
+        assert_eq!(stream.phase, TaskPhase::Open, "the task is not stalled or closed");
+        assert!(outcome.summary.contains("Do not retry or re-plan it now"), "{}", outcome.summary);
+        assert!(outcome.summary.ends_with("partial work"));
+    }
+
+    #[test]
+    fn a_provider_that_hit_its_limit_is_refused_and_others_are_not() {
+        use crate::graph::AgentProvider;
+        let run = test_run();
+        assert_eq!(run.limit_refusal(AgentProvider::Claude), None);
+        run.limited.insert("Claude".into(), "You've hit your 5-hour limit".into());
+        let refusal = run.limit_refusal(AgentProvider::Claude).expect("claude is paused");
+        assert!(refusal.contains("5-hour limit") && refusal.contains("Do not retry"), "{refusal}");
+        assert_eq!(run.limit_refusal(AgentProvider::Codex), None, "another provider keeps working");
+    }
+
+    #[test]
+    fn a_workspace_claim_is_released_when_setup_is_dropped() {
+        let workspaces: Arc<DashMap<PathBuf, String>> = Arc::new(DashMap::new());
+        let root = PathBuf::from("/repo");
+        workspaces.insert(root.clone(), "run-1".into());
+        drop(WorkspaceClaim { workspaces: workspaces.clone(), root: root.clone(), run_id: "run-1".into(), armed: true });
+        assert!(workspaces.is_empty());
+        workspaces.insert(root.clone(), "run-2".into());
+        drop(WorkspaceClaim { workspaces: workspaces.clone(), root: root.clone(), run_id: "run-2".into(), armed: false });
+        assert_eq!(workspaces.len(), 1, "a disarmed claim leaves the run's hold in place");
+    }
+
+    #[test]
+    fn a_usage_limit_is_recognised_and_an_ordinary_failure_is_not() {
+        let limited = Outcome {
+            status: "failed".into(),
+            exit_code: Some(1),
+            summary: "working...\nYou've hit your 5-hour limit · resets 7:40am (Asia/Manila)\n".into(),
+            headline: "You've hit your 5-hour limit".into(),
+            detail: ReportDetail::default(),
+        };
+        assert!(usage_limit_notice(&limited).unwrap().contains("resets 7:40am"));
+        let ordinary = Outcome { summary: "typecheck failed: limit of 3 retries is a setting".into(), headline: "Gate 'typecheck' failed".into(), ..limited };
+        assert_eq!(usage_limit_notice(&ordinary), None);
+    }
+
+    #[test]
+    fn a_delegation_the_plan_does_not_list_is_adopted_not_refused() {
         let run = test_run();
         run.plan.lock().unwrap().extend(
             merge_plan(&[], vec![("a".into(), "A".into(), vec![])]).unwrap(),
         );
-        assert!(run.admit_attempt("e1@ceo.0", None, "x", 3, true).is_err(), "a delegation must name a planned task");
-        let ghost = run.admit_attempt("e1#ghost", Some("ghost"), "ghost", 3, true).unwrap_err().to_string();
-        assert!(ghost.contains("Add it with plan_tasks"), "{ghost}");
+        // A call with no id is not part of the plan, and an id the plan lacks is added to it as it starts.
+        assert_eq!(run.admit_attempt("e1@ceo.0", None, "x", 3, true).unwrap(), 1);
+        assert_eq!(run.admit_attempt("e1#ghost", Some("ghost"), "ghost", 3, true).unwrap(), 1);
+        let plan = run.plan.lock().unwrap().clone();
+        let ghost = plan.iter().find(|task| task.id == "ghost").expect("the new task joined the plan");
+        assert_eq!(ghost.state, PlanState::Running);
+        assert!(ghost.depends_on.is_empty());
         // A verification or an escalation is not a planned task: it is admitted with or without an id.
         assert_eq!(run.admit_attempt("e2@dev.0", None, "verifies with qa", 3, false).unwrap(), 1);
         assert_eq!(run.admit_attempt("e3#ghost", Some("ghost"), "ghost", 3, false).unwrap(), 1);
@@ -2939,7 +3179,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_a_plan_admits_only_ready_planned_tasks() {
+    fn a_run_with_a_plan_holds_planned_tasks_to_their_order() {
         let run = RunContext::new(
             "run-1".into(),
             PathBuf::from("/repo"),
@@ -2960,8 +3200,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let unnamed = run.admit_attempt("e1@ceo.0", None, "x", 3, true).unwrap_err().to_string();
-        assert!(unnamed.contains("task_id"), "unexpected refusal: {unnamed}");
+        // Order is still enforced for planned tasks.
         let waiting = run.admit_attempt("e1#b", Some("b"), "b", 3, true).unwrap_err().to_string();
         assert!(waiting.contains("waits for a"), "unexpected refusal: {waiting}");
 

@@ -166,6 +166,8 @@ export function OrchestrationCanvas({
   // On by default: the team runs commands without prompts, and the CEO asks its questions first, so the
   // user is asked once, up front, and then the work goes straight through. Untick it to be asked as it goes.
   const [unattended, setUnattended] = useState(true);
+  // Off by default: the CEO sizes the goal and does a small one itself. Tick it to review a plan first.
+  const [planFirst, setPlanFirst] = useState(false);
   const goalRef = useRef<HTMLTextAreaElement>(null);
   // The goal field grows with its text, up to the height cap in its class.
   useLayoutEffect(() => {
@@ -563,7 +565,7 @@ export function OrchestrationCanvas({
     try {
       // The backend reads the topology from disk, so a dirty canvas must be saved first.
       if (dirty && !(await persist())) return;
-      const runId = await ipc.startOrchestrationRun(repoPath, rootId, trimmedGoal, unattended);
+      const runId = await ipc.startOrchestrationRun(repoPath, rootId, trimmedGoal, unattended, planFirst);
       showRun(
         runId,
         rootId,
@@ -766,6 +768,19 @@ export function OrchestrationCanvas({
             className="accent-amber-500"
           />
           Unattended
+        </label>
+        <label
+          className="flex items-center gap-1.5 text-xs text-zinc-400"
+          title="The CEO proposes a plan and waits for your approval before it acts, even for a small goal. Off: the CEO does a trivial goal itself, delegates a single task once, and proposes a plan only for larger or unclear work. Applies to the next run."
+        >
+          <input
+            type="checkbox"
+            checked={planFirst}
+            onChange={(e) => setPlanFirst(e.target.checked)}
+            disabled={run !== null}
+            className="accent-indigo-500"
+          />
+          Plan first
         </label>
         {run ? (
           <button type="button" onClick={() => void stopRun()} disabled={busy} className="rounded-md bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50">
