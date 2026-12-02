@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EMPTY_LEDGER, applyLedgerEvent, ledgerFromEvents } from "./ledger";
+import { EMPTY_LEDGER, applyLedgerEvent, formatTokens, ledgerFromEvents } from "./ledger";
 
 const planned = {
   tasks: [
@@ -122,5 +122,20 @@ describe("ledgerFromEvents", () => {
     const ledger = ledgerFromEvents(events);
     expect(ledger.plan[0].state).toBe("accepted");
     expect(ledger.attempts[0]).toMatchObject({ state: "accepted", merge: "merged" });
+  });
+});
+
+describe("token usage", () => {
+  it("adds up the output tokens of every attempt on a task", () => {
+    const task = { stream: "e1#a", taskId: "a", task: "a", state: "running", attempt: 1, maxRetries: 3 };
+    let ledger = applyLedgerEvent(EMPTY_LEDGER, "task", task, "dev");
+    ledger = applyLedgerEvent(ledger, "handoff", { task: "a", usage: { outputTokens: 1200 } }, "dev");
+    ledger = applyLedgerEvent(ledger, "handoff", { task: "a", usage: { outputTokens: 800 } }, "dev");
+    ledger = applyLedgerEvent(ledger, "handoff", { task: "a", usage: null }, "dev");
+    expect(ledger.attempts[0].outputTokens).toBe(2000);
+  });
+
+  it("reads counts at a glance", () => {
+    expect(["950", formatTokens(950), formatTokens(12_300), formatTokens(1_250_000)]).toEqual(["950", "950", "12k", "1.3M"]);
   });
 });
