@@ -4,6 +4,8 @@ import {
   edgePresentation,
   fromFlow,
   hasDuplicateEdge,
+  isReadOnlyChecker,
+  nodeWarnings,
   reconnectRoute,
   rootCandidates,
   toFlow,
@@ -212,5 +214,17 @@ describe("reconnectRoute", () => {
     const edges = flow([route("e1", "ceo", "dev")]);
     expect(reconnectRoute(edges, "e1", drop("ceo", "qa", null, "in-0"))).toBe(edges);
     expect(reconnectRoute(edges, "missing", drop("ceo", "qa", "out-0", "in-0"))).toBe(edges);
+  });
+});
+
+describe("nodeWarnings", () => {
+  it("warns about a costly effort and about a checker that cannot run commands", () => {
+    const base = defaultAgentData("Debugger & QA");
+    expect(nodeWarnings({ ...base, effort: "", access: "verify" })).toEqual([]);
+    expect(nodeWarnings({ ...base, effort: "max", access: "verify" })[0]).toContain('Effort "max"');
+    expect(nodeWarnings({ ...base, effort: "high", access: "read-only" })[0]).toContain("cannot run a shell command");
+    expect(isReadOnlyChecker({ ...base, access: "read-only" })).toBe(true);
+    expect(isReadOnlyChecker({ ...base, access: "verify" })).toBe(false);
+    expect(nodeWarnings({ ...defaultAgentData("Senior Developer"), access: "read-only", effort: "high" })).toEqual([]);
   });
 });

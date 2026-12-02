@@ -19,6 +19,8 @@ import {
   DEFAULT_SILENCE_TIMEOUT_SEC,
   MAX_RETRIES_LIMIT,
   MAX_SILENCE_TIMEOUT_SEC,
+  isReadOnlyChecker,
+  nodeWarnings,
   type AgentFlowNode,
   type RoutingFlowEdge,
 } from "../lib/graph";
@@ -66,6 +68,7 @@ export function NodeInspector({
   onCreateRole?: (role: Role) => Promise<RoleInfo>;
 }) {
   const data = node.data;
+  const warnings = nodeWarnings(data);
   const [creating, setCreating] = useState(false);
   const roleId = data.roleId ?? NO_ROLE;
   const current = roles.find((role) => role.id === roleId);
@@ -206,6 +209,25 @@ export function NodeInspector({
           })}
         </select>
       </Field>
+
+      {warnings.length > 0 ? (
+        <ul className="list-disc space-y-0.5 pl-4 text-[11px]" role="status" aria-label="Agent settings warnings">
+          {warnings.map((warning) => (
+            <li key={warning} className="text-amber-300">
+              {warning}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {isReadOnlyChecker(data) ? (
+        <button
+          type="button"
+          onClick={() => onChange({ access: "verify" })}
+          className="self-start rounded-md border border-amber-500/50 px-2 py-1 text-[11px] text-amber-200 hover:bg-amber-500/10"
+        >
+          Switch to "Run checks, no edits"
+        </button>
+      ) : null}
 
       <Field label="Worktree isolation" hint={lockHint ?? "Shared reuses the upstream worktree (live edits). Isolated gets a child branch."}>
         <select
