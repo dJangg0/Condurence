@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::git::cmd;
 use crate::git::diff_engine::parse_status_porcelain_v2;
 use crate::git::locks::RepoLocks;
@@ -228,7 +228,18 @@ pub async fn archive_workspace(
         args.push("--force");
     }
     args.push(target_str.as_str());
-    cmd::run(&root, &args).await?;
+    if let Err(error) = cmd::run(&root, &args).await {
+        // Git removes only a folder it still registers as a worktree. A folder whose registration is gone,
+        // because its entry under .git/worktrees was removed, cannot be taken by `worktree remove`, even with
+        // --force. The user has confirmed the discard, so the folder is removed by hand and the stale entries
+        // pruned. Without that confirmation the error stands, and nothing is removed.
+        if !(discard_changes && error.to_string().contains("is not a working tree")) {
+            return Err(error);
+        }
+        std::fs::remove_dir_all(&target)
+            .map_err(|reason| AppError::msg(format!("could not remove {folder}: {reason}")))?;
+        cmd::run(&root, &["worktree", "prune"]).await?;
+    }
 
     let Some(branch) = branch.filter(|_| delete_branch) else {
         return Ok(ArchiveOutcome { branch_deleted: false, branch_note: None });
@@ -269,6 +280,45 @@ async fn set_upstream_on_push(root: &Path, workspace: &Path) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs git in `dir` for a test fixture, and fails the test when git does.
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// A repository with one workspace folder `zed` holding an uncommitted file, whose registration
+    /// has been removed the way it is in a folder git no longer knows.
+    fn orphaned_workspace(tmp: &Path) -> std::path::PathBuf {
+        let root = tmp.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&root, &["worktree", "add", "-q", ".worktrees/zed", "-b", "zed"]);
+        std::fs::write(root.join(".worktrees/zed/notes.txt"), "unsaved").unwrap();
+        std::fs::remove_dir_all(root.join(".git/worktrees/zed")).unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_folder_is_removed_only_once_its_discard_is_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = orphaned_workspace(tmp.path());
+        let locks = RepoLocks::default();
+
+        let refused = archive_workspace(&locks, None, &root, Some("zed"), "zed", "origin", false, false).await;
+        assert!(refused.is_err());
+        assert!(root.join(".worktrees/zed/notes.txt").exists(), "a refused archive removes nothing");
+
+        archive_workspace(&locks, None, &root, Some("zed"), "zed", "origin", false, true)
+            .await
+            .expect("the confirmed discard archives the folder");
+        assert!(!root.join(".worktrees/zed").exists());
+    }
 
     fn taken(names: &[&str]) -> HashSet<String> {
         names.iter().map(|name| name.to_string()).collect()

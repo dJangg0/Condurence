@@ -13,6 +13,8 @@ pub async fn raw(cwd: &Path, args: &[&str]) -> AppResult<Output> {
         .current_dir(cwd)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Git's messages are matched in places (e.g. archiving an orphaned worktree), so they stay in English.
+        .env("LC_ALL", "C")
         .output()
         .await
         .map_err(|e| AppError::msg(format!("failed to run git: {e}")))
