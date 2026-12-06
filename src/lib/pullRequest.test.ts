@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pullButton } from "./pullRequest";
+import { prefilledDescription, pullButton, pullRequestBody, pullRequestTitleError } from "./pullRequest";
 import type { PullRequestStatus } from "../types/pulls";
 
 const open: PullRequestStatus = {
@@ -55,5 +55,26 @@ describe("pullButton", () => {
 
   it("offers a new PR after the previous one was closed", () => {
     expect(pullButton({ ...open, state: "CLOSED" })).toMatchObject({ label: "Create PR", action: "create" });
+  });
+});
+
+describe("the Create PR form", () => {
+  it("refuses a blank title, and a title that spans lines or is too long", () => {
+    expect(pullRequestTitleError("  ")).toBe("The PR needs a title.");
+    expect(pullRequestTitleError("two\nlines")).toMatch(/one line/);
+    expect(pullRequestTitleError("x".repeat(257))).toMatch(/one line/);
+    expect(pullRequestTitleError("Fix login")).toBeNull();
+  });
+
+  it("starts the description with the repository's PR preferences, then the commit draft", () => {
+    expect(prefilledDescription("## Summary\n\n## Test plan", "- Fix login")).toBe("## Summary\n\n## Test plan\n\n- Fix login");
+    expect(prefilledDescription("", "- Fix login")).toBe("- Fix login");
+    expect(prefilledDescription("  Template  ", "")).toBe("Template");
+  });
+
+  it("adds the additional context to the end of the description only when there is some", () => {
+    expect(pullRequestBody("Summary", "Reviewers: see the migration")).toBe("Summary\n\nReviewers: see the migration");
+    expect(pullRequestBody("Summary", "   ")).toBe("Summary");
+    expect(pullRequestBody("", "Only context")).toBe("Only context");
   });
 });

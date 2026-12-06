@@ -85,7 +85,7 @@ async fn a_pr_opens_from_the_committed_branch() {
     // Before creating, GitHub has no PR for the branch.
     assert!(pulls::status(Some(&gh), &work, BRANCH, "origin").await.unwrap().is_none());
 
-    let pr = pulls::create(Some(&gh), &work, BRANCH, "main", "origin").await.expect("create should open the PR");
+    let pr = pulls::create(Some(&gh), &work, BRANCH, "main", "origin", None, None).await.expect("create should open the PR");
     assert_eq!(pr.number, 7);
     assert_eq!(pr.state, "OPEN");
     assert_eq!(pr.url, "https://github.com/acme/demo/pull/7");
@@ -109,9 +109,9 @@ async fn a_second_create_surfaces_gh_s_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let (_origin, work) = setup(dir.path());
     let gh = fake_gh(dir.path());
-    pulls::create(Some(&gh), &work, BRANCH, "main", "origin").await.expect("first create");
+    pulls::create(Some(&gh), &work, BRANCH, "main", "origin", None, None).await.expect("first create");
 
-    let error = pulls::create(Some(&gh), &work, BRANCH, "main", "origin").await.expect_err("a duplicate PR must be refused");
+    let error = pulls::create(Some(&gh), &work, BRANCH, "main", "origin", None, None).await.expect_err("a duplicate PR must be refused");
     assert!(error.to_string().contains("already exists"), "unexpected error: {error}");
 }
 
@@ -125,7 +125,7 @@ async fn a_branch_with_no_commits_is_not_pushed_or_opened() {
     let empty = "feature/empty";
     git(&work, &["checkout", "-q", "-b", empty, "main"]);
 
-    let error = pulls::create(Some(&gh), &work, empty, "main", "origin").await.expect_err("nothing to open a PR for");
+    let error = pulls::create(Some(&gh), &work, empty, "main", "origin", None, None).await.expect_err("nothing to open a PR for");
     assert!(error.to_string().contains("no commits beyond origin/main"), "unexpected error: {error}");
     assert!(error.to_string().contains("Commit your changes first"), "unexpected error: {error}");
 
@@ -138,7 +138,7 @@ async fn a_branch_with_no_commits_is_not_pushed_or_opened() {
 async fn create_needs_the_gh_cli() {
     let dir = tempfile::tempdir().unwrap();
     let (_origin, work) = setup(dir.path());
-    let error = pulls::create(None, &work, BRANCH, "main", "origin").await.expect_err("no gh, no PR");
+    let error = pulls::create(None, &work, BRANCH, "main", "origin", None, None).await.expect_err("no gh, no PR");
     assert!(error.to_string().contains("GitHub CLI"), "unexpected error: {error}");
 }
 
@@ -151,7 +151,7 @@ async fn uncommitted_edits_stay_out_of_the_pr() {
     let gh = fake_gh(dir.path());
     std::fs::write(work.join("unsaved.txt"), "not committed\n").unwrap();
 
-    pulls::create(Some(&gh), &work, BRANCH, "main", "origin").await.expect("create");
+    pulls::create(Some(&gh), &work, BRANCH, "main", "origin", None, None).await.expect("create");
 
     let remote_files = git(&origin, &["ls-tree", "--name-only", &format!("refs/heads/{BRANCH}")]);
     assert!(remote_files.contains("greeting.txt"));
@@ -177,7 +177,7 @@ async fn a_manual_commit_puts_the_pending_edits_into_the_pr() {
     );
     assert!(pulls::commit_changes(&work, "   ").await.is_err(), "an empty message is refused");
 
-    pulls::create(Some(&gh), &work, BRANCH, "main", "origin").await.expect("create should open the PR");
+    pulls::create(Some(&gh), &work, BRANCH, "main", "origin", None, None).await.expect("create should open the PR");
     let remote_files = git(&origin, &["ls-tree", "--name-only", &format!("refs/heads/{BRANCH}")]);
     assert!(remote_files.contains("unsaved.txt"), "the committed edit must be on the remote: {remote_files}");
 }
@@ -204,7 +204,7 @@ async fn work_on_the_base_branch_moves_to_its_own_branch_and_opens_a_pr() {
     assert!(git(&work, &["status", "--porcelain"]).contains("unsaved.txt"), "the uncommitted edit came along");
 
     pulls::commit_changes(&work, "Agent changes: work on main").await.expect("commit");
-    let pr = pulls::create(Some(&gh), &work, branch, "main", "origin").await.expect("open the PR");
+    let pr = pulls::create(Some(&gh), &work, branch, "main", "origin", None, None).await.expect("open the PR");
     assert_eq!(pr.number, 7);
 
     let remote_files = git(&origin, &["ls-tree", "--name-only", &format!("refs/heads/{branch}")]);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { DiffDetail, FileList } from "./DiffViewer";
 import { FilesPane } from "./FilesPane";
 import { PrSplitButton } from "./PrSplitButton";
@@ -7,7 +7,9 @@ import { TerminalPane } from "./TerminalPane";
 import { ipc, newSessionId } from "../lib/ipc";
 import { watchWorkspaceDirty } from "../lib/workspaceWatch";
 import { openPullRequest } from "../lib/pullActions";
+import { prefilledDescription, pullRequestTitleError, type PullRequestFieldValues } from "../lib/pullRequest";
 import { changedPaths, commitMessageFor, defaultBranchName, prControl, validBranchName, type PrItemId } from "../lib/changes";
+import { PullRequestFields } from "./PullRequestFields";
 import { DEFAULT_REPO_SETTINGS, baseBranchOf } from "../lib/repoSettings";
 import {
   canStartReview,
@@ -23,6 +25,9 @@ import type { PullRequestStatus } from "../types/pulls";
 
 type Mode = "committed" | "uncommitted";
 type Tab = "files" | "changes";
+/** The terminal open under a workspace's review: a review, or the agent that resolves conflicts. */
+export type ReviewSlot = { sessionId: string; label: string; hidden: boolean };
+
 type Props = {
   run: RunRecord;
   /** The workspace to open first. Without one, the run's first workspace opens. */
@@ -30,9 +35,17 @@ type Props = {
   transcript: TranscriptItem[];
   nameOf: (nodeId: string) => string;
   onClose: () => void;
+  /**
+   * The review terminals by workspace path. The canvas keeps them, so a review keeps running and its output
+   * stays when this panel closes or the workspace changes.
+   */
+  reviews: Record<string, ReviewSlot>;
+  setReviews: Dispatch<SetStateAction<Record<string, ReviewSlot>>>;
 };
 
 const cacheKey = (path: string, mode: Mode) => `${path}|${mode}`;
+/** How often the open PR is read again while the panel is open, so Merge and Resolve appear by themselves. */
+const PR_POLL_MS = 20_000;
 
 /**
  * The review pane of a run, full width in the orchestration view, laid out like Conductor's: the
@@ -42,7 +55,7 @@ const cacheKey = (path: string, mode: Mode) => `${path}|${mode}`;
  * the context chosen in the drawer, and its terminal opens here too. Nothing is committed, pushed
  * or opened until the user presses a button.
  */
-export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onClose }: Props) {
+export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onClose, reviews, setReviews }: Props) {
   const [settings, setSettings] = useState<RepoGitSettings>(DEFAULT_REPO_SETTINGS);
   const base = baseBranchOf(settings);
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
@@ -57,6 +70,9 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   const [confirming, setConfirming] = useState(false);
   // The branch that work on the base branch moves to, editable in the confirmation.
   const [newBranch, setNewBranch] = useState("");
+  // The Create PR form: whether the pending edits are committed first, and the title, description and context.
+  const [commitFirst, setCommitFirst] = useState(false);
+  const [prFields, setPrFields] = useState<PullRequestFieldValues>({ title: "", description: "", context: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -67,8 +83,18 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   const [worktreesVersion, setWorktreesVersion] = useState(0);
   const [options, setOptions] = useState<ReviewOptions>(() => loadReviewOptions(run.repoPath));
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [review, setReview] = useState<{ sessionId: string; agent: string } | null>(null);
-  const [reviewHidden, setReviewHidden] = useState(false);
+  // The review terminal of the selected workspace, held by the canvas so closing this panel keeps it.
+  const review = reviews[selectedPath] ?? null;
+  const reviewHidden = review?.hidden ?? false;
+  const setReview = (slot: Omit<ReviewSlot, "hidden"> | null) =>
+    setReviews((current) => {
+      const next = { ...current };
+      if (slot) next[selectedPath] = { ...slot, hidden: false };
+      else delete next[selectedPath];
+      return next;
+    });
+  const setReviewHidden = (hidden: boolean) =>
+    setReviews((current) => (current[selectedPath] ? { ...current, [selectedPath]: { ...current[selectedPath], hidden } } : current));
 
   const branch = worktrees.find((item) => item.path === selectedPath)?.branch ?? null;
   const committed = diffs[cacheKey(selectedPath, "committed")];
@@ -158,25 +184,36 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     reloadRef.current();
   }, [run.status]);
 
-  // The PR of the selected workspace. Its status is read when the workspace is picked, and again on request.
+  // The PR of the selected workspace. It is read when the workspace is picked, on request, and again every
+  // PR_POLL_MS while the panel is open, since checks and conflicts change on GitHub without a local event.
+  // A merged PR never changes again, so polling stops there.
   useEffect(() => {
     setPr(undefined);
     if (!branch) return;
     let cancelled = false;
-    ipc
-      .pullRequestStatus(selectedPath, branch, settings.remote)
-      .then((status) => {
-        if (!cancelled) setPr(status);
-      })
-      .catch((reason: unknown) => {
-        if (cancelled) return;
-        setPr(undefined);
-        // Without a status the PR button is hidden, so say why instead of leaving it missing.
-        console.warn("[ChangesPanel] pull request status unavailable", { branch, reason });
-        setError(`Could not read this branch's pull request: ${String(reason)}`);
-      });
+    let timer: number | undefined;
+    const poll = () => {
+      ipc
+        .pullRequestStatus(selectedPath, branch, settings.remote)
+        .then((status) => {
+          if (cancelled) return;
+          setPr(status);
+          if (status?.state === "MERGED") return;
+          timer = window.setTimeout(poll, PR_POLL_MS);
+        })
+        .catch((reason: unknown) => {
+          if (cancelled) return;
+          setPr(undefined);
+          // Without a status the PR button is hidden, so say why instead of leaving it missing.
+          console.warn("[ChangesPanel] pull request status unavailable", { branch, reason });
+          setError(`Could not read this branch's pull request: ${String(reason)}`);
+          timer = window.setTimeout(poll, PR_POLL_MS);
+        });
+    };
+    poll();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [selectedPath, branch, settings.remote, prVersion]);
 
@@ -194,8 +231,6 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   const switchWorkspace = (path: string) => {
     setSelectedPath(path);
     setConfirming(false);
-    setReview(null);
-    setReviewHidden(false);
     setModeChosen(false);
     setError(null);
   };
@@ -215,7 +250,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   };
 
   /** `startOn` moves work on the base branch onto that new branch first. */
-  const createPr = async (commitFirst: boolean, startOn: string | null = null) => {
+  const createPr = async (commit: boolean, startOn: string | null = null) => {
     if (!branch) return;
     setBusy(true);
     setError(null);
@@ -225,8 +260,11 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
         branch,
         base,
         remote: settings.remote,
-        commitMessage: commitFirst ? commitMessageFor(run.goal) : null,
+        commitMessage: commit ? commitMessageFor(run.goal) : null,
         newBranch: startOn,
+        title: prFields.title,
+        description: prFields.description,
+        context: prFields.context,
       });
       setPr(created);
       setConfirming(false);
@@ -250,10 +288,80 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     }
   };
 
+  /** Squash-merges the open PR. The backend refuses it again if GitHub says it is not ready. */
+  const mergePr = async () => {
+    if (!branch) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setPr(await ipc.mergePullRequest(selectedPath, branch, settings.remote));
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  };
+
+  /**
+   * Brings the base into the branch. If that conflicts, the agent that resolves them opens in this
+   * panel. Pressing Resolve again commits and pushes once the conflicts are gone.
+   */
+  const resolvePr = async () => {
+    if (!branch) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const outcome = await ipc.syncWithBase(selectedPath, branch, base, settings.remote);
+      if (outcome.conflicts.length > 0) {
+        const sessionId = newSessionId();
+        await ipc.startAgentTask(sessionId, selectedPath, "resolve", base);
+        setReview({ sessionId, label: "Resolve · conflicts" });
+        setReviewHidden(false);
+        setError(`${outcome.message} Conflicts: ${outcome.conflicts.join(", ")}.`);
+      }
+      setPr(await ipc.pullRequestStatus(selectedPath, branch, settings.remote));
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  };
+
+  // Opening a PR form reads the draft title and description from the branch's commits.
+  useEffect(() => {
+    if (!confirming || !branch) return;
+    // On the base branch the PR comes from a new branch, so the base has no commits of its own to draft from.
+    if (branch === base) {
+      setPrFields({ title: commitMessageFor(run.goal), description: prefilledDescription(settings.prPreferences, ""), context: "" });
+      return;
+    }
+    let cancelled = false;
+    ipc
+      .getPullRequestDraft(selectedPath, branch, base, settings.remote)
+      .then((draft) => {
+        if (!cancelled) setPrFields({ title: draft.title, description: prefilledDescription(settings.prPreferences, draft.body), context: "" });
+      })
+      .catch((reason: unknown) => {
+        if (!cancelled) setError(String(reason));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [confirming, branch, selectedPath, base, settings.remote, settings.prPreferences, run.goal]);
+
   const onPrItem = (id: PrItemId) => {
-    if (id === "create") void createPr(false);
-    else if (id === "commit-and-create") setConfirming(true);
-    else if (id === "branch-and-create") {
+    // Every PR starts from its form, so the title and description can be edited before anything is pushed.
+    if (id === "create") {
+      setCommitFirst(false);
+      setConfirming(true);
+    } else if (id === "merge") void mergePr();
+    else if (id === "resolve") void resolvePr();
+    else if (id === "commit-and-create") {
+      setCommitFirst(true);
+      setConfirming(true);
+    } else if (id === "branch-and-create") {
       setNewBranch(defaultBranchName(run.id));
       setConfirming(true);
     }
@@ -272,8 +380,8 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     setError(null);
     try {
       const handoffs = handoffSummary(transcript, nameOf);
-      await ipc.startReview(sessionId, selectedPath, settings.baseRef, options.agent, reviewContextFor(options, run.goal, handoffs));
-      setReview({ sessionId, agent: options.agent });
+      await ipc.startReview(sessionId, selectedPath, settings.baseRef, options.agent, reviewContextFor(options, run.goal, handoffs, settings.reviewPreferences));
+      setReview({ sessionId, label: `Review · ${options.agent}` });
       setReviewHidden(false);
       setReviewOpen(false);
     } catch (reason) {
@@ -401,29 +509,51 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
           uncommitted={uncommitted ?? []}
           message={commitMessageFor(run.goal)}
           busy={busy}
+          fields={prFields}
+          onFields={setPrFields}
           onConfirm={() => void createPr(uncommittedCount > 0, newBranch.trim())}
           onCancel={() => setConfirming(false)}
         />
       ) : null}
 
       {confirming && branch && !onBaseBranch ? (
-        <div className="space-y-2 border-b border-indigo-500/30 bg-indigo-500/5 px-4 py-3">
+        <div className="space-y-2.5 border-b border-indigo-500/30 bg-indigo-500/5 px-4 py-3">
           <div className="text-xs text-zinc-200">
-            Commit {uncommittedCount} file{uncommittedCount === 1 ? "" : "s"} on <span className="font-mono">{branch}</span>, then open the PR:
+            {commitFirst && uncommittedCount > 0 ? (
+              <>
+                Commit {uncommittedCount} file{uncommittedCount === 1 ? "" : "s"} on <span className="font-mono">{branch}</span>, then open the PR:
+              </>
+            ) : (
+              <>
+                Open the PR for <span className="font-mono">{branch}</span> from its commits:
+              </>
+            )}
           </div>
-          <ul className="max-h-24 space-y-0.5 overflow-y-auto font-mono text-[11px] text-zinc-400">
-            {(uncommitted ?? []).map((item) => (
-              <li key={item.path} className="truncate">
-                {item.status} {item.path}
-              </li>
-            ))}
-          </ul>
-          <div className="truncate text-[11px] text-zinc-500" title={commitMessageFor(run.goal)}>
-            Message: {commitMessageFor(run.goal)}
-          </div>
+          {commitFirst && uncommittedCount > 0 ? (
+            <>
+              <ul className="max-h-24 space-y-0.5 overflow-y-auto font-mono text-[11px] text-zinc-400">
+                {(uncommitted ?? []).map((item) => (
+                  <li key={item.path} className="truncate">
+                    {item.status} {item.path}
+                  </li>
+                ))}
+              </ul>
+              <div className="truncate text-[11px] text-zinc-500" title={commitMessageFor(run.goal)}>
+                Message: {commitMessageFor(run.goal)}
+              </div>
+            </>
+          ) : null}
+          <PullRequestFields values={prFields} onChange={setPrFields} disabled={busy} />
           <div className="flex gap-2">
-            <PrButton onClick={() => void createPr(true)} disabled={busy}>
-              {busy ? "Working…" : `Commit ${uncommittedCount} file${uncommittedCount === 1 ? "" : "s"} & open PR`}
+            <PrButton
+              onClick={() => void createPr(commitFirst && uncommittedCount > 0)}
+              disabled={busy || pullRequestTitleError(prFields.title) !== null}
+            >
+              {busy
+                ? "Working…"
+                : commitFirst && uncommittedCount > 0
+                  ? `Commit ${uncommittedCount} file${uncommittedCount === 1 ? "" : "s"} & open PR`
+                  : "Open PR"}
             </PrButton>
             <button
               type="button"
@@ -485,7 +615,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
       {review && !reviewHidden ? (
         <div className="flex h-72 shrink-0 flex-col border-t border-zinc-800">
           <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-1.5 text-xs text-zinc-400">
-            <span>Review · {review.agent}</span>
+            <span>{review.label}</span>
             <button type="button" onClick={() => setReviewHidden(true)} className="text-zinc-500 hover:text-zinc-200">
               Hide
             </button>
@@ -512,6 +642,8 @@ function StartBranchConfirm({
   uncommitted,
   message,
   busy,
+  fields,
+  onFields,
   onConfirm,
   onCancel,
 }: {
@@ -523,10 +655,12 @@ function StartBranchConfirm({
   uncommitted: FileDiff[];
   message: string;
   busy: boolean;
+  fields: PullRequestFieldValues;
+  onFields: (next: PullRequestFieldValues) => void;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const valid = validBranchName(name.trim());
+  const valid = validBranchName(name.trim()) && pullRequestTitleError(fields.title) === null;
   const count = uncommitted.length;
   return (
     <div className="space-y-2.5 border-b border-indigo-500/30 bg-indigo-500/5 px-4 py-3">
@@ -573,6 +707,7 @@ function StartBranchConfirm({
       <div className="text-[11px] text-zinc-500">
         Your local <span className="font-mono">{base}</span> is not changed, but this checkout moves onto the new branch.
       </div>
+      <PullRequestFields values={fields} onChange={onFields} disabled={busy} />
       <div className="flex gap-2">
         <PrButton onClick={onConfirm} disabled={busy || !valid}>
           {busy ? "Working…" : count > 0 ? "Create branch, commit & open PR" : "Create branch & open PR"}

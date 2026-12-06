@@ -7,7 +7,12 @@ export const DEFAULT_REPO_SETTINGS: RepoGitSettings = {
   deleteBranchOnArchive: false,
   archiveOnMerge: false,
   setUpstreamOnPush: true,
+  reviewPreferences: "",
+  prPreferences: "",
 };
+
+/** The most characters each preference may hold. The backend refuses longer ones. */
+export const PREFERENCE_LIMIT = 4000;
 
 /** The base branch without its remote: `origin/release/1.0` becomes `release/1.0`. */
 export function baseBranchOf(settings: RepoGitSettings): string {

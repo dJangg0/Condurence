@@ -290,8 +290,30 @@ pub async fn create_pull_request(
     branch: String,
     base: String,
     remote: String,
+    title: Option<String>,
+    body: Option<String>,
 ) -> AppResult<pulls::PullRequestStatus> {
-    pulls::create(gh_binary().as_deref(), Path::new(&worktree_path), &branch, &base, &remote).await
+    pulls::create(
+        gh_binary().as_deref(),
+        Path::new(&worktree_path),
+        &branch,
+        &base,
+        &remote,
+        title.as_deref(),
+        body.as_deref(),
+    )
+    .await
+}
+
+/// The title and description a new PR of this branch starts from.
+#[tauri::command]
+pub async fn get_pull_request_draft(
+    worktree_path: String,
+    branch: String,
+    base: String,
+    remote: String,
+) -> AppResult<pulls::PullRequestDraft> {
+    pulls::draft(Path::new(&worktree_path), &branch, &base, &remote).await
 }
 
 #[tauri::command]
@@ -318,6 +340,7 @@ pub fn start_agent_task(
     worktree_path: String,
     task: String,
     base: String,
+    preferences: Option<String>,
 ) -> AppResult<()> {
     let claude = resolver::resolve_provider("claude")
         .ok_or_else(|| AppError::msg("'claude' was not found on your PATH"))?;
@@ -325,7 +348,7 @@ pub fn start_agent_task(
     if !cwd.is_dir() {
         crate::error::bail!("'{worktree_path}' is not a directory");
     }
-    let prompt = pulls::task_prompt(&task, &base)?;
+    let prompt = pulls::task_prompt(&task, &base, preferences.as_deref())?;
     runtime.db.record_pty_session(&session_id, None, None, &cwd, "claude", now_ms())?;
     runtime.pty.spawn(SpawnSpec {
         session_id,

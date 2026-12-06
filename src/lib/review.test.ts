@@ -72,7 +72,14 @@ describe("reviewContextFor", () => {
       handoffs: null,
       testCommand: "npm test",
       focus: null,
+      preferences: null,
     });
+  });
+
+  it("carries the repository's review preferences, left out when blank", () => {
+    const options = { ...DEFAULT_REVIEW_OPTIONS };
+    expect(reviewContextFor(options, "", "", "  Check migrations.  ").preferences).toBe("Check migrations.");
+    expect(reviewContextFor(options, "", "", "   ").preferences).toBeNull();
   });
 
   it("drops the goal when it is not wanted or empty", () => {

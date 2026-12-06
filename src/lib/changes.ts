@@ -1,4 +1,5 @@
 import type { PullRequestStatus } from "../types/pulls";
+import { pullButton } from "./pullRequest";
 
 /** What a manual button on one agent worktree does. Nothing here runs on its own. */
 export type ChangeAction = "none" | "create" | "commit-and-create";
@@ -38,7 +39,15 @@ export function workspaceCommitMessage(paths: readonly string[]): string {
   return `Update ${paths.length} files`;
 }
 
-export type PrItemId = "create" | "commit-and-create" | "branch-and-create" | "open" | "copy-link" | "copy-branch";
+export type PrItemId =
+  | "create"
+  | "commit-and-create"
+  | "branch-and-create"
+  | "open"
+  | "merge"
+  | "resolve"
+  | "copy-link"
+  | "copy-branch";
 
 export type PrItem = {
   id: PrItemId;
@@ -81,6 +90,21 @@ export function prControl(input: {
   }
 
   const { pr } = input;
+  // An open PR becomes Merge once it is mergeable and every check passed, and Resolve while it conflicts.
+  // The same rules drive the workspace's own button, so the two never disagree.
+  const next = pr && pr.state === "OPEN" ? pullButton(pr, input.base) : null;
+  if (pr && next?.action === "merge") {
+    return {
+      primary: { id: "merge", label: `Merge PR #${pr.number}`, disabled: false },
+      menu: [{ id: "copy-link", label: "Copy PR link" }, COPY_BRANCH],
+    };
+  }
+  if (pr && next?.action === "resolve") {
+    return {
+      primary: { id: "resolve", label: "Resolve conflicts", disabled: false },
+      menu: [{ id: "copy-link", label: "Copy PR link" }, COPY_BRANCH],
+    };
+  }
   if (pr && (pr.state === "OPEN" || pr.state === "MERGED")) {
     return {
       primary: { id: "open", label: `PR #${pr.number} · ${pr.state.toLowerCase()}`, href: pr.url, disabled: false },

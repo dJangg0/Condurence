@@ -145,6 +145,10 @@ export type RepoGitSettings = {
   deleteBranchOnArchive: boolean;
   archiveOnMerge: boolean;
   setUpstreamOnPush: boolean;
+  /** Standing instructions sent to the reviewer with every review. */
+  reviewPreferences: string;
+  /** Standing text a new PR's description starts from. */
+  prPreferences: string;
 };
 
 /** One orchestration run in the history. Mirrors `RunRecord` in `src-tauri/src/runtime/state_db.rs`. */

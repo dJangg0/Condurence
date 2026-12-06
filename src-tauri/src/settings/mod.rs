@@ -19,7 +19,14 @@ pub struct RepoGitSettings {
     pub archive_on_merge: bool,
     /// New workspaces set an upstream on a plain `git push`.
     pub set_upstream_on_push: bool,
+    /// Standing instructions for the reviewer of this repository. Sent with every review.
+    pub review_preferences: String,
+    /// Standing text for a PR description in this repository. A new PR's description starts from it.
+    pub pr_preferences: String,
 }
+
+/// The most characters one preference may hold, so a pasted document cannot bloat every review or PR.
+pub const MAX_PREFERENCE_CHARS: usize = 4000;
 
 impl Default for RepoGitSettings {
     fn default() -> Self {
@@ -29,6 +36,8 @@ impl Default for RepoGitSettings {
             delete_branch_on_archive: false,
             archive_on_merge: false,
             set_upstream_on_push: true,
+            review_preferences: String::new(),
+            pr_preferences: String::new(),
         }
     }
 }
@@ -48,6 +57,11 @@ impl RepoGitSettings {
     pub fn validate(&self) -> AppResult<()> {
         if !valid_name(&self.remote) {
             crate::error::bail!("'{}' is not a valid remote name", self.remote);
+        }
+        for (label, text) in [("review preferences", &self.review_preferences), ("PR preferences", &self.pr_preferences)] {
+            if text.chars().count() > MAX_PREFERENCE_CHARS {
+                crate::error::bail!("the {label} are longer than {MAX_PREFERENCE_CHARS} characters");
+            }
         }
         let Some((remote, branch)) = self.base_ref.split_once('/') else {
             crate::error::bail!("the base must look like origin/main, not '{}'", self.base_ref);
@@ -88,6 +102,18 @@ mod tests {
         assert!(!defaults.delete_branch_on_archive);
         assert!(!defaults.archive_on_merge);
         assert!(defaults.set_upstream_on_push);
+        assert!(defaults.review_preferences.is_empty() && defaults.pr_preferences.is_empty());
+    }
+
+    #[test]
+    fn preferences_are_capped_so_a_pasted_document_cannot_bloat_every_review() {
+        let long = "x".repeat(MAX_PREFERENCE_CHARS + 1);
+        let settings = RepoGitSettings { pr_preferences: long.clone(), ..RepoGitSettings::default() };
+        assert!(settings.validate().is_err());
+        let settings = RepoGitSettings { review_preferences: long, ..RepoGitSettings::default() };
+        assert!(settings.validate().is_err());
+        let settings = RepoGitSettings { review_preferences: "x".repeat(MAX_PREFERENCE_CHARS), ..RepoGitSettings::default() };
+        assert!(settings.validate().is_ok());
     }
 
     #[test]

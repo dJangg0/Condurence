@@ -27,6 +27,12 @@ export type BranchPull = {
   headSha: string | null;
 };
 
+/** The title and description a new PR starts from, read from the branch's commits. */
+export type PullRequestDraft = {
+  title: string;
+  body: string;
+};
+
 /** What `sync_with_base` did. `conflicts` lists files still unmerged when it stopped. */
 export type SyncOutcome = {
   pushed: boolean;
