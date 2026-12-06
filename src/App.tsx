@@ -4,9 +4,9 @@ import { ipc } from "./lib/ipc";
 import { useConnections } from "./lib/connections";
 import { usePreferences } from "./lib/preferences";
 import { canvasPaths, withoutCanvas } from "./lib/canvases";
-import { isInside } from "./lib/archive";
+import { isInside, workspaceFolder } from "./lib/archive";
 import { GitHubConnection } from "./components/GitHubConnection";
-import { ArchiveWorkspaceDialog } from "./components/ArchiveWorkspaceDialog";
+import { DiscardArchiveDialog } from "./components/DiscardArchiveDialog";
 import { OpenRepositoryDialog } from "./components/OpenRepositoryDialog";
 import { OrchestrationCanvas } from "./components/OrchestrationCanvas";
 import { RepoSettingsView } from "./components/RepoSettingsView";
@@ -45,10 +45,15 @@ export default function App() {
   const [branchPulls, setBranchPulls] = useState<Record<string, BranchPull[]>>({});
   // A repository whose Git settings are open, and the repository a new workspace is being made in.
   const [repoSettingsFor, setRepoSettingsFor] = useState<string | null>(null);
+  // A workspace that could not be archived because it has uncommitted files, waiting for the user to confirm the discard.
+  const [discarding, setDiscarding] = useState<{
+    repoPath: string;
+    worktree: WorktreeInfo;
+    files: string[];
+    unpushed: number;
+    remote: string;
+  } | null>(null);
   const [creating, setCreating] = useState<string | null>(null);
-  // The workspace whose archive confirmation is open. Only the user starts this: a PR created or
-  // merged never archives a workspace.
-  const [archiving, setArchiving] = useState<{ repoPath: string; worktree: WorktreeInfo } | null>(null);
   // Repositories whose orchestration canvas is kept mounted, so a run's progress survives switching
   // views, opening settings or moving to another repository.
   const [canvasRepos, setCanvasRepos] = useState<string[]>([]);
@@ -206,6 +211,47 @@ export default function App() {
     endSessions(sessions.filter((item) => isInside(item.cwd, archived.path)).map((item) => item.id));
   };
 
+  /**
+   * Archives a workspace as soon as the user asks. Nothing is discarded here: when the workspace has uncommitted
+   * files, the backend refuses and the discard dialog opens instead, listing them. Only the user starts this.
+   */
+  const archiveNow = async (repoPath: string, worktree: WorktreeInfo) => {
+    try {
+      await ipc.archiveWorkspace(repoPath, worktree.branch, workspaceFolder(worktree.path), false);
+    } catch (reason) {
+      try {
+        const [preview, settings] = await Promise.all([
+          ipc.archivePreview(repoPath, worktree.path, worktree.branch),
+          ipc.getRepoGitSettings(repoPath),
+        ]);
+        if (preview.uncommitted.length > 0) {
+          setDiscarding({
+            repoPath,
+            worktree,
+            files: preview.uncommitted,
+            unpushed: preview.unpushed,
+            remote: settings.remote,
+          });
+          return;
+        }
+      } catch {
+        // The files could not be read: fall through and show the reason the archive gave.
+      }
+      setError(String(reason));
+      return;
+    }
+    await finishArchive(repoPath, worktree);
+  };
+
+  /** Discards the uncommitted files and archives the workspace. Only the discard dialog calls this. */
+  const discardAndArchive = async () => {
+    if (!discarding) return;
+    const { repoPath, worktree } = discarding;
+    await ipc.archiveWorkspace(repoPath, worktree.branch, workspaceFolder(worktree.path), true);
+    setDiscarding(null);
+    await finishArchive(repoPath, worktree);
+  };
+
   /** Ends terminal sessions: their processes are stopped and their tabs go. */
   const endSessions = (ids: string[]) => {
     if (ids.length === 0) return;
@@ -261,7 +307,7 @@ export default function App() {
         branchPulls={branchPulls}
         onSelectWorktree={(repoPath, worktreePath) => void selectWorktree(repoPath, worktreePath)}
         onCreateWorkspace={(path) => void createWorkspace(path)}
-        onArchiveWorkspace={(repoPath, worktree) => setArchiving({ repoPath, worktree })}
+        onArchiveWorkspace={(repoPath, worktree) => void archiveNow(repoPath, worktree)}
         onOpenRepoSettings={(path) => void openRepoSettings(path)}
         settingsActive={settingsOpen}
         onOpenSettings={() => {
@@ -323,7 +369,7 @@ export default function App() {
                 repoPath={repo.path}
                 worktrees={worktrees[repo.path] ?? []}
                 activePath={activeWorktreePath}
-              onArchive={(worktree) => setArchiving({ repoPath: repo.path, worktree })}
+              onArchive={(worktree) => void archiveNow(repo.path, worktree)}
               onArchived={(worktree) => void finishArchive(repo.path, worktree)}
                 sessions={sessions}
                 selectedSessionIds={selectedSessionIds}
@@ -366,13 +412,15 @@ export default function App() {
         ) : null}
       </div>
 
-      {archiving ? (
-        <ArchiveWorkspaceDialog
-          key={archiving.worktree.path}
-          repoPath={archiving.repoPath}
-          worktree={archiving.worktree}
-          onArchived={(worktree) => void finishArchive(archiving.repoPath, worktree)}
-          onClose={() => setArchiving(null)}
+      {discarding ? (
+        <DiscardArchiveDialog
+          key={discarding.worktree.path}
+          label={discarding.worktree.branch ?? `detached ${discarding.worktree.head.slice(0, 8)}`}
+          files={discarding.files}
+          unpushed={discarding.unpushed}
+          remote={discarding.remote}
+          onConfirm={discardAndArchive}
+          onClose={() => setDiscarding(null)}
         />
       ) : null}
 

@@ -242,18 +242,66 @@ pub async fn list(gh: Option<&Path>, repo: &Path, remote: &str) -> AppResult<Vec
     parse_list(&output.stdout)
 }
 
-/// Pushes `branch` and opens a PR into `base` from its commits.
+/// The title and description a new PR starts from, read from the branch's commits.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestDraft {
+    pub title: String,
+    pub body: String,
+}
+
+/// The default title and description for a branch with these commit subjects, oldest first. One commit
+/// names the PR after itself. Several commits take the branch name, and list each subject in the body.
+pub fn draft_from_subjects(branch: &str, subjects: &[&str]) -> PullRequestDraft {
+    match subjects {
+        [only] => PullRequestDraft { title: (*only).to_string(), body: String::new() },
+        _ => PullRequestDraft {
+            title: branch.to_string(),
+            body: subjects.iter().map(|subject| format!("- {subject}")).collect::<Vec<_>>().join("\n"),
+        },
+    }
+}
+
+/// The title and description a new PR of this branch starts from. Reads the branch's commits since the
+/// base, so the draft matches what `gh pr create --fill` would have written.
+pub async fn draft(worktree: &Path, branch: &str, base: &str, remote: &str) -> AppResult<PullRequestDraft> {
+    validate_branch(branch)?;
+    validate_branch(base)?;
+    validate_branch(remote)?;
+    let range = format!("{remote}/{base}..{branch}");
+    let log = git::cmd::run(worktree, &["log", "--reverse", "--format=%s", range.as_str()]).await.unwrap_or_default();
+    let subjects: Vec<&str> = log.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    Ok(draft_from_subjects(branch, &subjects))
+}
+
+/// The most characters a PR title may hold. GitHub accepts longer ones, but a title that long is not a title.
+const PR_TITLE_CHARS: usize = 256;
+
+/// Pushes `branch` and opens a PR into `base`. The title and description are the user's when given, and
+/// otherwise come from the commits, as `gh pr create --fill` writes them.
 pub async fn create(
     gh: Option<&Path>,
     worktree: &Path,
     branch: &str,
     base: &str,
     remote: &str,
+    title: Option<&str>,
+    body: Option<&str>,
 ) -> AppResult<PullRequestStatus> {
     let gh = gh.ok_or_else(|| AppError::msg(github::GH_MISSING))?;
     validate_branch(branch)?;
     validate_branch(base)?;
     validate_branch(remote)?;
+    // Checked before anything is pushed: a title that gh would refuse must not leave a branch behind.
+    let title = title.map(str::trim);
+    if let Some(title) = title {
+        if title.is_empty() {
+            crate::error::bail!("The PR needs a title.");
+        }
+        if title.contains('\n') || title.chars().count() > PR_TITLE_CHARS {
+            crate::error::bail!("A PR title is one line, at most {PR_TITLE_CHARS} characters.");
+        }
+    }
     // A branch with no commits beyond the base has nothing for a PR to show. Checked before the push,
     // so no empty branch is published, and so `gh` is not left to fail with its own message.
     // If the base's remote-tracking ref is missing, the check is skipped and gh decides as before.
@@ -268,7 +316,14 @@ pub async fn create(
     // Push first, so `gh pr create` never has to ask about an unpushed branch.
     git::cmd::run(worktree, &["push", "--set-upstream", remote, branch]).await?;
     let repo = remotes::gh_repo_args(worktree, remote).await;
-    let mut args: Vec<&str> = vec!["pr", "create", "--base", base, "--head", branch, "--fill"];
+    // `=` keeps a title or body that starts with a dash from being read as a flag.
+    let title_arg = title.map(|title| format!("--title={title}"));
+    let body_arg = format!("--body={}", body.unwrap_or(""));
+    let mut args: Vec<&str> = vec!["pr", "create", "--base", base, "--head", branch];
+    match &title_arg {
+        Some(title_arg) => args.extend([title_arg.as_str(), body_arg.as_str()]),
+        None => args.push("--fill"),
+    }
     args.extend(repo.iter().map(String::as_str));
     let output = github::run_gh_within(gh, worktree, &args, PR_TIMEOUT).await?;
     if !output.status.success() {
@@ -432,6 +487,8 @@ pub struct ReviewContext {
     pub test_command: Option<String>,
     /// Anything specific the reviewer should look for.
     pub focus: Option<String>,
+    /// The repository's standing review preferences, sent with every review.
+    pub preferences: Option<String>,
 }
 
 /// Longest free text sent to the reviewer, so a long run cannot overflow the command line.
@@ -458,6 +515,9 @@ pub fn review_prompt(base: &str, context: &ReviewContext) -> AppResult<String> {
     );
     if let Some(goal) = clean(&context.goal) {
         out.push_str(&format!("\n## Goal\n{goal}\n"));
+    }
+    if let Some(preferences) = clean(&context.preferences) {
+        out.push_str(&format!("\n## Repository preferences\n{preferences}\n"));
     }
     if let Some(handoffs) = clean(&context.handoffs) {
         out.push_str(&format!("\n## How this run got here\n{handoffs}\n"));
@@ -487,14 +547,20 @@ pub fn review_prompt(base: &str, context: &ReviewContext) -> AppResult<String> {
 
 /// The first message an agent receives when it opens in a workspace. Only the base branch is
 /// interpolated, and it is validated first.
-pub fn task_prompt(task: &str, base: &str) -> AppResult<String> {
+pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>) -> AppResult<String> {
     validate_branch(base)?;
     match task {
-        "review" => Ok(format!(
-            "Review the changes on this branch against origin/{base}. Run `git diff origin/{base}...HEAD` \
-             and read the changed files. List correctness bugs, risky changes and missing tests, most severe \
-             first, with file and line references. Do not edit files."
-        )),
+        "review" => {
+            let mut prompt = format!(
+                "Review the changes on this branch against origin/{base}. Run `git diff origin/{base}...HEAD` \
+                 and read the changed files. List correctness bugs, risky changes and missing tests, most severe \
+                 first, with file and line references. Do not edit files."
+            );
+            if let Some(preferences) = clean_text(preferences) {
+                prompt.push_str(&format!("\n\n## Repository preferences\n{preferences}"));
+            }
+            Ok(prompt)
+        }
         "resolve" => Ok(format!(
             "This branch conflicts with origin/{base}. Run `git status` to list the conflicted files. Resolve \
              each conflict, keeping the intent of both sides, then `git add` the files and run \
@@ -502,6 +568,12 @@ pub fn task_prompt(task: &str, base: &str) -> AppResult<String> {
         )),
         other => crate::error::bail!("'{other}' is not an agent task"),
     }
+}
+
+/// Trimmed text, or `None` when there is nothing to say. Used for free text that goes into a prompt.
+fn clean_text(text: Option<&str>) -> Option<String> {
+    let trimmed = text?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(REVIEW_TEXT_CHARS).collect())
 }
 
 /// Branch names reach git and gh as arguments. Refuse anything that could read as an option or
@@ -683,17 +755,32 @@ mod tests {
         assert!(review_prompt("origin/main", &review(false, false)).is_err());
         assert!(review_prompt("--force", &review(true, false)).is_err());
 
+        let prefs = ReviewContext { committed: true, preferences: Some("Check migrations.".into()), ..ReviewContext::default() };
+        assert!(review_prompt("origin/main", &prefs).unwrap().contains("## Repository preferences\nCheck migrations."));
         let long = ReviewContext { committed: true, focus: Some("x".repeat(50_000)), ..ReviewContext::default() };
         let text = review_prompt("origin/main", &long).unwrap();
         assert!(text.len() < 10_000, "free text is capped, got {} bytes", text.len());
     }
 
     #[test]
+    fn a_draft_names_a_single_commit_after_itself_and_lists_several() {
+        assert_eq!(draft_from_subjects("aatrox", &["Fix login"]), PullRequestDraft { title: "Fix login".into(), body: String::new() });
+        assert_eq!(
+            draft_from_subjects("aatrox", &["Add a", "Add b"]),
+            PullRequestDraft { title: "aatrox".into(), body: "- Add a\n- Add b".into() }
+        );
+        assert_eq!(draft_from_subjects("aatrox", &[]), PullRequestDraft { title: "aatrox".into(), body: String::new() });
+    }
+
+    #[test]
     fn agent_tasks_are_known_and_the_base_is_checked() {
-        assert!(task_prompt("review", "main").unwrap().contains("origin/main...HEAD"));
-        assert!(task_prompt("resolve", "main").unwrap().contains("conflicts with origin/main"));
-        assert!(task_prompt("deploy", "main").is_err());
-        assert!(task_prompt("review", "main; rm -rf").is_err());
+        assert!(task_prompt("review", "main", None).unwrap().contains("origin/main...HEAD"));
+        assert!(task_prompt("resolve", "main", None).unwrap().contains("conflicts with origin/main"));
+        assert!(task_prompt("deploy", "main", None).is_err());
+        assert!(task_prompt("review", "main; rm -rf", None).is_err());
+        let with = task_prompt("review", "main", Some("  Check migrations.  ")).unwrap();
+        assert!(with.ends_with("## Repository preferences\nCheck migrations."), "{with}");
+        assert!(!task_prompt("review", "main", Some("   ")).unwrap().contains("Repository preferences"));
     }
 
     #[test]

@@ -35,11 +35,16 @@ describe("PrSplitButton", () => {
     expect(render({ changedFiles: 2 })).toContain("Commit &amp; create PR…");
   });
 
-  it("links to the PR once it exists", () => {
-    const markup = render({ pr: pr("OPEN") });
+  it("links to the PR while its checks run", () => {
+    const markup = render({ pr: { ...pr("OPEN"), checks: "pending" } });
     expect(markup).toContain('href="https://github.com/acme/demo/pull/7"');
     expect(markup).toContain("PR #7 · open");
     expect(markup).not.toContain("Create PR");
+  });
+
+  it("becomes Merge once the checks pass, and Resolve when the PR conflicts", () => {
+    expect(render({ pr: pr("OPEN") })).toContain("Merge PR #7");
+    expect(render({ pr: { ...pr("OPEN"), mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" } })).toContain("Resolve conflicts");
   });
 
   it("is disabled while the PR status is unknown, with the reason as its title", () => {

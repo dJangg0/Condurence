@@ -23,7 +23,7 @@ import type {
 } from "../types/orchestration";
 import type { ProviderAuth } from "../types/providers";
 import type { GitHubAccount, GitHubRepoConnection, GitHubRepoSummary } from "../types/github";
-import type { BranchPull, PullRequestStatus, SyncOutcome } from "../types/pulls";
+import type { BranchPull, PullRequestDraft, PullRequestStatus, SyncOutcome } from "../types/pulls";
 import type { ReviewContextPayload } from "./review";
 import type { Role, RoleInfo, RoleList } from "./roles";
 
@@ -67,8 +67,16 @@ export const ipc = {
   pullRequestStatus: (worktreePath: string, branch: string, remote: string) =>
     invoke<PullRequestStatus | null>("pull_request_status", { worktreePath, branch, remote }),
   listPullRequests: (repoPath: string) => invoke<BranchPull[]>("list_pull_requests", { repoPath }),
-  createPullRequest: (worktreePath: string, branch: string, base: string, remote: string) =>
-    invoke<PullRequestStatus>("create_pull_request", { worktreePath, branch, base, remote }),
+  createPullRequest: (
+    worktreePath: string,
+    branch: string,
+    base: string,
+    remote: string,
+    title: string | null = null,
+    body: string | null = null,
+  ) => invoke<PullRequestStatus>("create_pull_request", { worktreePath, branch, base, remote, title, body }),
+  getPullRequestDraft: (worktreePath: string, branch: string, base: string, remote: string) =>
+    invoke<PullRequestDraft>("get_pull_request_draft", { worktreePath, branch, base, remote }),
   mergePullRequest: (worktreePath: string, branch: string, remote: string) =>
     invoke<PullRequestStatus>("merge_pull_request", { worktreePath, branch, remote }),
   syncWithBase: (worktreePath: string, branch: string, base: string, remote: string) =>
@@ -80,8 +88,13 @@ export const ipc = {
   listRemotes: (repoPath: string) => invoke<string[]>("list_remotes", { repoPath }),
   listRemoteBranches: (repoPath: string, remote: string) =>
     invoke<string[]>("list_remote_branches", { repoPath, remote }),
-  startAgentTask: (sessionId: string, worktreePath: string, task: "review" | "resolve", base: string) =>
-    invoke<void>("start_agent_task", { sessionId, worktreePath, task, base }),
+  startAgentTask: (
+    sessionId: string,
+    worktreePath: string,
+    task: "review" | "resolve",
+    base: string,
+    preferences: string | null = null,
+  ) => invoke<void>("start_agent_task", { sessionId, worktreePath, task, base, preferences }),
   getGitDiff: (worktreePath: string) => invoke<FileDiff[]>("get_git_diff", { worktreePath }),
   getBranchDiff: (worktreePath: string, base: string) => invoke<FileDiff[]>("get_branch_diff", { worktreePath, base }),
   listWorktreeFiles: (worktreePath: string) => invoke<FileListing>("list_worktree_files", { worktreePath }),

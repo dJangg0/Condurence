@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ipc } from "../lib/ipc";
-import { DEFAULT_REPO_SETTINGS, baseBranchOf } from "../lib/repoSettings";
+import { DEFAULT_REPO_SETTINGS, PREFERENCE_LIMIT, baseBranchOf } from "../lib/repoSettings";
 import type { RepoGitSettings } from "../types/orchestration";
 
 /**
@@ -76,15 +76,18 @@ export function RepoSettingsView({ repoPath, repoName }: { repoPath: string; rep
         {settings === null ? (
           <p className="mt-6 text-sm text-zinc-500">{error ?? "Loading…"}</p>
         ) : (
-          <GitSettingsPanel
-            settings={settings}
-            remotes={remotes}
-            branches={branches}
-            onChange={(patch) => void save({ ...settings, ...patch })}
-            onRemoteChange={changeRemote}
-            error={error}
-            saving={saving}
-          />
+          <>
+            <GitSettingsPanel
+              settings={settings}
+              remotes={remotes}
+              branches={branches}
+              onChange={(patch) => void save({ ...settings, ...patch })}
+              onRemoteChange={changeRemote}
+              error={error}
+              saving={saving}
+            />
+            <ActionsPanel settings={settings} onChange={(patch) => void save({ ...settings, ...patch })} />
+          </>
         )}
       </div>
     </div>
@@ -174,6 +177,76 @@ export function GitSettingsPanel({
         {error ? <span className="text-red-300">{error}</span> : saving ? <span className="text-zinc-500">Saving…</span> : null}
       </div>
     </section>
+  );
+}
+
+/**
+ * Actions: standing instructions for the agents this repository runs. Each text is saved when its field
+ * loses focus, so a keystroke does not write the settings.
+ */
+export function ActionsPanel({
+  settings,
+  onChange,
+}: {
+  settings: RepoGitSettings;
+  onChange: (patch: Partial<RepoGitSettings>) => void;
+}) {
+  return (
+    <section className="mt-12 border-t border-zinc-800 pt-8">
+      <h2 className="text-lg font-medium text-zinc-100">Actions</h2>
+      <p className="mt-1 text-xs text-zinc-500">Instructions for the actions this repository runs.</p>
+      <PreferenceField
+        label="Code review preferences"
+        description="Sent to the reviewer with every review in this repository. The focus typed in the review drawer is added for that review."
+        value={settings.reviewPreferences}
+        onCommit={(text) => onChange({ reviewPreferences: text })}
+      />
+      <PreferenceField
+        label="Create PR preferences"
+        description="A new PR's description starts from this text, such as a template to fill in. The commit list follows it."
+        value={settings.prPreferences}
+        onCommit={(text) => onChange({ prPreferences: text })}
+      />
+    </section>
+  );
+}
+
+function PreferenceField({
+  label,
+  description,
+  value,
+  onCommit,
+}: {
+  label: string;
+  description: string;
+  value: string;
+  onCommit: (text: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  // A saved value that arrives from elsewhere replaces what is typed.
+  useEffect(() => setDraft(value), [value]);
+  const tooLong = draft.length > PREFERENCE_LIMIT;
+  return (
+    <div className="mt-6 space-y-2">
+      <div className="text-sm font-medium text-zinc-100">{label}</div>
+      <p className="text-xs leading-relaxed text-zinc-500">{description}</p>
+      <textarea
+        aria-label={label}
+        value={draft}
+        rows={5}
+        spellCheck={false}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => {
+          if (draft !== value && !tooLong) onCommit(draft);
+        }}
+        className="w-full resize-y rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-indigo-500"
+      />
+      {tooLong ? (
+        <div className="text-xs text-red-300">
+          {draft.length} characters. The limit is {PREFERENCE_LIMIT}, so this is not saved yet.
+        </div>
+      ) : null}
+    </div>
   );
 }
 

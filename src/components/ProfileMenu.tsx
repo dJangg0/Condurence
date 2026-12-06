@@ -5,6 +5,7 @@ import { TokenUsageSection, USAGE_SUMMARY_DAYS } from "./TokenUsageSection";
 import { ipc } from "../lib/ipc";
 import type { Connections } from "../lib/connections";
 import type { Preferences, ThemeChoice } from "../lib/preferences";
+import { SOUND_EVENTS, SOUND_PRESETS, playSound, type SoundEvent, type SoundPreset } from "../lib/sounds";
 import type { ProviderUsage } from "../types/orchestration";
 
 const THEMES: Array<{ id: ThemeChoice; label: string }> = [
@@ -211,6 +212,30 @@ export function ProfileMenu({
                 </button>
               );
             })}
+          </div>
+
+          <div className={SECTION_LABEL}>Sounds</div>
+          <div className="space-y-2 px-2 pb-1">
+            {SOUND_EVENTS.map((event) => (
+              <label key={event.id} className="block text-[11px] text-zinc-400">
+                {event.label}
+                <select
+                  value={preferences.sounds[event.id]}
+                  onChange={(change) => {
+                    const preset = change.target.value as SoundPreset;
+                    onChange({ sounds: { ...preferences.sounds, [event.id as SoundEvent]: preset } });
+                    playSound(preset);
+                  }}
+                  className={`${FIELD} mt-0.5`}
+                >
+                  {SOUND_PRESETS.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
           </div>
         </div>
       ) : null}

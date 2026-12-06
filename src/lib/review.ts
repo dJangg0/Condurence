@@ -34,6 +34,8 @@ export type ReviewContextPayload = {
   handoffs: string | null;
   testCommand: string | null;
   focus: string | null;
+  /** The repository's standing review preferences. */
+  preferences: string | null;
 };
 
 export function canStartReview(options: ReviewOptions): boolean {
@@ -41,7 +43,12 @@ export function canStartReview(options: ReviewOptions): boolean {
 }
 
 /** The payload for the chosen options. Ticked-off context and blank text are left out. */
-export function reviewContextFor(options: ReviewOptions, goal: string, handoffs: string): ReviewContextPayload {
+export function reviewContextFor(
+  options: ReviewOptions,
+  goal: string,
+  handoffs: string,
+  preferences: string = "",
+): ReviewContextPayload {
   return {
     committed: options.committed,
     uncommitted: options.uncommitted,
@@ -50,6 +57,7 @@ export function reviewContextFor(options: ReviewOptions, goal: string, handoffs:
     handoffs: options.includeHandoffs && handoffs.trim() ? handoffs : null,
     testCommand: options.testCommand.trim() || null,
     focus: options.focus.trim() || null,
+    preferences: preferences.trim() || null,
   };
 }
 

@@ -18,7 +18,9 @@ const run: RunRecord = {
 describe("ChangesPanel", () => {
   it("opens as a full-width dialog with its diff modes and review control", () => {
     const markup = renderToStaticMarkup(
-      <ChangesPanel run={run} initialPath="/repo/.worktrees/aatrox" transcript={[]} nameOf={(id) => id} onClose={() => undefined} />,
+      <ChangesPanel run={run} initialPath="/repo/.worktrees/aatrox" transcript={[]} nameOf={(id) => id} onClose={() => undefined}
+      reviews={{}}
+      setReviews={() => undefined} />,
     );
     expect(markup).toContain('aria-label="Changes"');
     expect(markup).toContain("Changes · add dark mode");
@@ -30,7 +32,9 @@ describe("ChangesPanel", () => {
 
   it("offers All files and Changes as tabs, opening on Changes", () => {
     const markup = renderToStaticMarkup(
-      <ChangesPanel run={run} transcript={[]} nameOf={(id) => id} onClose={() => undefined} />,
+      <ChangesPanel run={run} transcript={[]} nameOf={(id) => id} onClose={() => undefined}
+      reviews={{}}
+      setReviews={() => undefined} />,
     );
     expect(markup).toContain('role="tablist" aria-label="Review"');
     expect(markup).toMatch(/aria-selected="false"[^>]*>All files</);
@@ -39,7 +43,9 @@ describe("ChangesPanel", () => {
 
   it("keeps Create PR out until it knows which workspace and branch it is for", () => {
     const markup = renderToStaticMarkup(
-      <ChangesPanel run={run} transcript={[]} nameOf={(id) => id} onClose={() => undefined} />,
+      <ChangesPanel run={run} transcript={[]} nameOf={(id) => id} onClose={() => undefined}
+      reviews={{}}
+      setReviews={() => undefined} />,
     );
     expect(markup).not.toContain("Create PR");
   });

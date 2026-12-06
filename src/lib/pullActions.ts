@@ -1,5 +1,6 @@
 import { ipc } from "./ipc";
 import type { PullRequestStatus } from "../types/pulls";
+import { pullRequestBody } from "./pullRequest";
 
 /**
  * Opens a PR from a worktree's branch. Each step runs only after the user asked for the PR, and in
@@ -17,6 +18,11 @@ export async function openPullRequest(input: {
   remote: string;
   commitMessage: string | null;
   newBranch?: string | null;
+  /** The PR's title, as the user wrote it. */
+  title: string;
+  /** The PR's description, and the additional context the user added, which follows it. */
+  description: string;
+  context: string;
 }): Promise<PullRequestStatus> {
   let branch = input.branch;
   if (input.newBranch) {
@@ -26,5 +32,12 @@ export async function openPullRequest(input: {
   if (input.commitMessage) {
     await ipc.commitWorktreeChanges(input.worktreePath, input.commitMessage);
   }
-  return ipc.createPullRequest(input.worktreePath, branch, input.base, input.remote);
+  return ipc.createPullRequest(
+    input.worktreePath,
+    branch,
+    input.base,
+    input.remote,
+    input.title.trim(),
+    pullRequestBody(input.description, input.context),
+  );
 }

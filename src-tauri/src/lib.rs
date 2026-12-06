@@ -69,6 +69,7 @@ pub fn run() {
             ipc::commands::pull_request_status,
             ipc::commands::list_pull_requests,
             ipc::commands::create_pull_request,
+            ipc::commands::get_pull_request_draft,
             ipc::commands::merge_pull_request,
             ipc::commands::sync_with_base,
             ipc::commands::start_agent_task,

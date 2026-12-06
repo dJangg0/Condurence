@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyStatus,
   applyToolCall,
+  applyToolResult,
   clearEdges,
   formatElapsed,
   parseEdgeTool,
@@ -59,6 +60,26 @@ describe("edge flow", () => {
   it("a node that was never called leaves the state alone", () => {
     const state: EdgeFlowState = { e1: "out" };
     expect(applyStatus(state, edges, "qa", "idle")).toBe(state);
+  });
+});
+
+describe("a tool call returning", () => {
+  const topology = [{ id: "e-ceo-dev", source: "ceo", target: "dev", relationType: "delegates_to" as const }];
+
+  it("turns a refused handoff back, since its target never started", () => {
+    const out = applyToolCall({}, topology, "ceo", "delegate_to_dev");
+    expect(applyToolResult(out, topology, "ceo", "delegate_to_dev")).toEqual({ "e-ceo-dev": "back" });
+  });
+
+  it("leaves a handoff alone when its target already reported and it is back", () => {
+    const back: EdgeFlowState = { "e-ceo-dev": "back" };
+    expect(applyToolResult(back, topology, "ceo", "delegate_to_dev")).toBe(back);
+  });
+
+  it("ignores calls that are not edge tools, and callers with no such edge", () => {
+    const out: EdgeFlowState = { "e-ceo-dev": "out" };
+    expect(applyToolResult(out, topology, "ceo", "report_task_result")).toBe(out);
+    expect(applyToolResult(out, topology, "dev", "delegate_to_ceo")).toBe(out);
   });
 });
 

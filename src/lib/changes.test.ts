@@ -95,10 +95,19 @@ describe("prControl", () => {
   });
 
   it("turns into a link to the PR once one is open or merged, with its link and branch to copy", () => {
-    const open = prControl({ ...base, pr: pr("OPEN") });
+    const open = prControl({ ...base, pr: { ...pr("OPEN"), checks: "pending" } });
     expect(open?.primary).toMatchObject({ id: "open", label: "PR #7 · open", href: "https://github.com/acme/demo/pull/7" });
     expect(open?.menu.map((item) => item.id)).toEqual(["copy-link", "copy-branch"]);
     expect(prControl({ ...base, changedFiles: 2, pr: pr("MERGED") })?.primary.label).toBe("PR #7 · merged");
+  });
+
+  it("offers Merge once the PR is mergeable with every check passing, and Resolve while it conflicts", () => {
+    expect(prControl({ ...base, pr: pr("OPEN") })?.primary).toMatchObject({ id: "merge", label: "Merge PR #7", disabled: false });
+    const conflicting = { ...pr("OPEN"), mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" };
+    expect(prControl({ ...base, pr: conflicting })?.primary).toMatchObject({ id: "resolve", label: "Resolve conflicts" });
+    // While checks run, the PR stays a link: Merge is not offered yet.
+    const running = { ...pr("OPEN"), checks: "pending" as const };
+    expect(prControl({ ...base, pr: running })?.primary).toMatchObject({ id: "open", label: "PR #7 · open" });
   });
 
   it("offers Create PR again after the old PR was closed", () => {

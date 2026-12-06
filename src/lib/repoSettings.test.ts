@@ -9,6 +9,8 @@ describe("repository settings", () => {
       deleteBranchOnArchive: false,
       archiveOnMerge: false,
       setUpstreamOnPush: true,
+      reviewPreferences: "",
+      prPreferences: "",
     });
   });
 

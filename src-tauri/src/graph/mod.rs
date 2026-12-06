@@ -273,9 +273,9 @@ fn starter_graph() -> OrchestrationGraph {
                     effort: String::new(),
                     skills: vec![],
                     context_paths: vec!["tests/".into()],
-                    system_prompt: "Review the delegated changes against their acceptance criteria and the gate output. Isolate each failure and report it with evidence. You cannot edit files: send the fix back to the developer.".into(),
+                    system_prompt: "Review the delegated changes against their acceptance criteria and the gate output. Isolate each failure and report it with evidence. You may run commands freely but must not edit tracked files: send each fix back to the developer.".into(),
                     worktree_mode: WorktreeMode::Shared,
-                    access: AccessLevel::ReadOnly,
+                    access: AccessLevel::Verify,
                     role_id: String::new(),
                     status: NodeStatus::Idle,
                 },
@@ -506,6 +506,14 @@ mod tests {
         let json = serde_json::to_string(&graph).unwrap();
         let back: OrchestrationGraph = serde_json::from_str(&json).unwrap();
         assert_eq!(graph, back);
+    }
+
+    #[test]
+    fn the_default_debugger_runs_checks_but_edits_no_tracked_file() {
+        let graph = default_graph();
+        let debugger = graph.nodes.iter().find(|node| node.id == "debugger").unwrap();
+        assert_eq!(debugger.data.access, AccessLevel::Verify);
+        assert_eq!(debugger.data.role_id, "debugger-qa");
     }
 
     #[test]

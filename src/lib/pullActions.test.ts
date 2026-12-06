@@ -8,8 +8,8 @@ vi.mock("./ipc", () => ({
       calls.push(`commit ${path} ${message}`);
       return "abc";
     }),
-    createPullRequest: vi.fn(async (path: string, branch: string, base: string, remote: string) => {
-      calls.push(`create ${path} ${branch} ${base} ${remote}`);
+    createPullRequest: vi.fn(async (path: string, branch: string, base: string, remote: string, title: string | null, body: string | null) => {
+      calls.push(`create ${path} ${branch} ${base} ${remote} | ${title} | ${JSON.stringify(body)}`);
       return { number: 7 };
     }),
   },
@@ -17,7 +17,16 @@ vi.mock("./ipc", () => ({
 
 import { openPullRequest } from "./pullActions";
 
-const input = { worktreePath: "/w", branch: "feature", base: "main", remote: "origin", commitMessage: null };
+const input = {
+  worktreePath: "/w",
+  branch: "feature",
+  base: "main",
+  remote: "origin",
+  commitMessage: null,
+  title: "Fix login",
+  description: "Summary",
+  context: "",
+};
 
 describe("openPullRequest", () => {
   beforeEach(() => {
@@ -26,17 +35,17 @@ describe("openPullRequest", () => {
 
   it("only pushes and opens the PR when asked for nothing else", async () => {
     await openPullRequest(input);
-    expect(calls).toEqual(["create /w feature main origin"]);
+    expect(calls).toEqual(['create /w feature main origin | Fix login | "Summary"']);
   });
 
   it("commits the pending edits first when given a message", async () => {
     await openPullRequest({ ...input, commitMessage: "Agent changes: x" });
-    expect(calls).toEqual(["commit /w Agent changes: x", "create /w feature main origin"]);
+    expect(calls).toEqual(["commit /w Agent changes: x", 'create /w feature main origin | Fix login | "Summary"']);
   });
 
   it("moves work on the base branch onto a new branch, then commits, then opens the PR from the new branch", async () => {
     await openPullRequest({ ...input, branch: "main", commitMessage: "msg", newBranch: "oc/abc12345/changes" });
-    expect(calls).toEqual(["start /w oc/abc12345/changes", "commit /w msg", "create /w oc/abc12345/changes main origin"]);
+    expect(calls).toEqual(["start /w oc/abc12345/changes", "commit /w msg", 'create /w oc/abc12345/changes main origin | Fix login | "Summary"']);
   });
 
   it("stops at the first step that fails, so nothing later runs", async () => {
