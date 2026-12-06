@@ -25,6 +25,16 @@ export function parseEdgeTool(tool: string): { relation: RelationType; target: s
   return null;
 }
 
+/** The edge an edge tool call travels along, if the call is one. */
+function toolEdge(edges: readonly FlowEdge[], callerNodeId: string, tool: string): FlowEdge | undefined {
+  const parsed = parseEdgeTool(tool);
+  if (!parsed) return undefined;
+  return edges.find(
+    (candidate) =>
+      candidate.source === callerNodeId && candidate.target === parsed.target && candidate.relationType === parsed.relation,
+  );
+}
+
 /** A node called an edge tool: the matching edge starts carrying a message toward its target. */
 export function applyToolCall(
   state: EdgeFlowState,
@@ -32,13 +42,23 @@ export function applyToolCall(
   callerNodeId: string,
   tool: string,
 ): EdgeFlowState {
-  const parsed = parseEdgeTool(tool);
-  if (!parsed) return state;
-  const edge = edges.find(
-    (candidate) =>
-      candidate.source === callerNodeId && candidate.target === parsed.target && candidate.relationType === parsed.relation,
-  );
+  const edge = toolEdge(edges, callerNodeId, tool);
   return edge ? { ...state, [edge.id]: "out" } : state;
+}
+
+/**
+ * An edge tool call returned to its caller. If its message is still travelling, it is on its way back
+ * now: a refused or failed call never starts its target, so nothing else would turn it around. A call
+ * whose target already reported is already back, and is left alone.
+ */
+export function applyToolResult(
+  state: EdgeFlowState,
+  edges: readonly FlowEdge[],
+  callerNodeId: string,
+  tool: string,
+): EdgeFlowState {
+  const edge = toolEdge(edges, callerNodeId, tool);
+  return edge && state[edge.id] === "out" ? { ...state, [edge.id]: "back" } : state;
 }
 
 /** A node finished (or failed): messages that were travelling to it now travel back. */

@@ -25,7 +25,7 @@ import { TerminalPane } from "./TerminalPane";
 import { PaneHandle } from "./PaneHandle";
 import { UsageMeter } from "./UsageMeter";
 import { ChangesButton } from "./ChangesButton";
-import { ChangesPanel } from "./ChangesPanel";
+import { ChangesPanel, type ReviewSlot } from "./ChangesPanel";
 import { useRunChangeCount } from "../lib/useRunChangeCount";
 import { transcriptItems } from "../lib/history";
 import { goalSubmit } from "../lib/goalInput";
@@ -33,9 +33,12 @@ import { events, ipc, newSessionId } from "../lib/ipc";
 import { describeHandoff } from "../lib/handoff";
 import { describeResume, describeWatchdog } from "../lib/journal";
 import { resumableRun } from "../lib/resume";
+import { readPreferences } from "../lib/preferences";
+import { announce } from "../lib/sounds";
 import {
   applyStatus as applyEdgeStatus,
   applyToolCall,
+  applyToolResult,
   clearEdges,
   returningEdgeIds,
   type EdgeFlowState,
@@ -202,6 +205,8 @@ export function OrchestrationCanvas({
   const [runs, setRuns] = useState<RunRecord[]>([]);
   // The full-width review pane: the run it belongs to, and the workspace it opened on (none: the first).
   const [changesFor, setChangesFor] = useState<{ runId: string; path: string | null } | null>(null);
+  // The review terminals by workspace path. They live here, not in the panel, so a review outlives the panel.
+  const [reviews, setReviews] = useState<Record<string, ReviewSlot>>({});
   // The journal of the run under review, whose handoffs a review can be given.
   const [reviewEvents, setReviewEvents] = useState<RunEvent[]>([]);
   // Run progress: which edges are carrying a message, when each agent started, and its last result.
@@ -214,6 +219,8 @@ export function OrchestrationCanvas({
   const edgesRef = useRef(edges);
   const followRef = useRef(follow);
   const focusRef = useRef(focusNodeId);
+  // Set once the orchestrator has left. Delegates stopped with it then end quietly, without a sound each.
+  const runEndedRef = useRef(false);
 
   useEffect(() => {
     nodesRef.current = nodes;
@@ -272,6 +279,7 @@ export function OrchestrationCanvas({
   useEffect(() => {
     if (!run) return;
     let disposed = false;
+    runEndedRef.current = false;
     const unlisteners: Array<() => void> = [];
     const track = (unlisten: () => void) => {
       if (disposed) unlisten();
@@ -300,6 +308,23 @@ export function OrchestrationCanvas({
           if (payload.runId !== runId) return;
           applyStatus(node.id, payload.status, payload.sessionId);
           setEdgeFlow((current) => applyEdgeStatus(current, flowEdges(), node.id, payload.status));
+          if (node.id === run.rootId && (payload.status === "idle" || payload.status === "error")) {
+            // The orchestrator only leaves when the run ends, and ending it stops every delegate, so
+            // no message is still in flight and no agent is still running. Clear what is left on screen.
+            runEndedRef.current = true;
+            announce("done", readPreferences().sounds);
+            setEdgeFlow({});
+            setNodes((current) =>
+              current.map((other) =>
+                other.data.status === "running" || other.data.status === "waiting_approval"
+                  ? { ...other, data: { ...other.data, status: "idle" } }
+                  : other,
+              ),
+            );
+          }
+          if (node.id !== run.rootId && (payload.status === "idle" || payload.status === "error") && !runEndedRef.current) {
+            announce("task", readPreferences().sounds);
+          }
           if (payload.status === "running") setStartedAt((current) => ({ ...current, [node.id]: Date.now() }));
           const headline = payload.summary;
           if (headline && (payload.status === "idle" || payload.status === "error")) {
@@ -324,6 +349,12 @@ export function OrchestrationCanvas({
           const tool = entry.payload.tool;
           setEdgeFlow((current) => applyToolCall(current, flowEdges(), caller, tool));
         }
+        if (entry.kind === "mcp_result" && entry.nodeId && typeof entry.payload.tool === "string") {
+          const caller = entry.nodeId;
+          const tool = entry.payload.tool;
+          setEdgeFlow((current) => applyToolResult(current, flowEdges(), caller, tool));
+          return;
+        }
         setLedger((current) => applyLedgerEvent(current, entry.kind, entry.payload, entry.nodeId));
         setLog((current) => [
           ...current.slice(-399),
@@ -338,7 +369,10 @@ export function OrchestrationCanvas({
       })
       .then(track);
     void events
-      .approvalRequest(runId, (request) => setApprovals((current) => [...current, request]))
+      .approvalRequest(runId, (request) => {
+        announce("attention", readPreferences().sounds);
+        setApprovals((current) => [...current, request]);
+      })
       .then(track);
 
     // Events may fire before we subscribed (the root starts during the start call), so
@@ -354,9 +388,12 @@ export function OrchestrationCanvas({
           const sessionId = typeof event.payload.sessionId === "string" ? event.payload.sessionId : null;
           applyStatus(event.nodeId, status, sessionId);
           replayedFlow = applyEdgeStatus(replayedFlow, flowEdges(), event.nodeId, status);
+          if (event.nodeId === run.rootId && (status === "idle" || status === "error")) replayedFlow = {};
           if (status === "running") replayedStarts[event.nodeId] = event.createdMs;
         } else if (event.kind === "mcp_call" && event.nodeId && typeof event.payload.tool === "string") {
           replayedFlow = applyToolCall(replayedFlow, flowEdges(), event.nodeId, event.payload.tool);
+        } else if (event.kind === "mcp_result" && event.nodeId && typeof event.payload.tool === "string") {
+          replayedFlow = applyToolResult(replayedFlow, flowEdges(), event.nodeId, event.payload.tool);
         }
       }
       // Anything already returning is stale by now. Live events that arrived first win.
@@ -1021,6 +1058,8 @@ export function OrchestrationCanvas({
           transcript={transcriptItems(reviewEvents)}
           nameOf={nameOf}
           onClose={() => setChangesFor(null)}
+          reviews={reviews}
+          setReviews={setReviews}
         />
       ) : null}
     </div>

@@ -1019,6 +1019,15 @@ impl Router {
             Err(AppError::msg(format!("unknown tool '{name}'")))
         };
 
+        // The call has returned to its caller. A refused call never starts its target, so the canvas
+        // needs this to stop showing the handoff as still travelling.
+        self.log(
+            Some(run.as_ref()),
+            Some(instance.node_id.as_str()),
+            "mcp_result",
+            json!({ "tool": name, "isError": result.is_err() }),
+        );
+
         // Tool failures are reported inside the result (isError) so the calling model can
         // react; they are not protocol errors.
         Ok(match result {
