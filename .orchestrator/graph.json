@@ -64,9 +64,9 @@
       "data": {
         "name": "Debugger & QA",
         "role": "Verification",
-        "provider": "codex",
-        "model": "",
-        "effort": "",
+        "provider": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": "medium",
         "skills": [],
         "contextPaths": [
           "tests/"
