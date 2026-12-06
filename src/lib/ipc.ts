@@ -50,6 +50,8 @@ export const ipc = {
   /** The built-in roles, the app's own and this workspace's pinned ones (`.orchestrator/roles/`), each with what is wrong with it. */
   listRoles: (repoPath: string) => invoke<RoleList>("list_roles", { repoPath }),
   /** Saves a new role in the app's own folder (`~/.condurence/roles/<id>.md`), so every workspace has it. An id that is already a role is refused. */
+  /** Writes the role context files (AGENTS.md, docs/roles, skills, folders) that are missing. Never overwrites. Returns the paths created. */
+  scaffoldRoleContext: (repoPath: string, roleIds?: string[]) => invoke<string[]>("scaffold_role_context", { repoPath, roleIds }),
   saveRole: (repoPath: string, role: Role) => invoke<RoleInfo>("save_role", { repoPath, role }),
   saveGraph: (repoPath: string, graph: OrchestrationGraph) => invoke<void>("save_graph", { repoPath, graph }),
 

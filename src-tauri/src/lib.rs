@@ -53,6 +53,7 @@ pub fn run() {
             ipc::commands::save_graph,
             ipc::commands::list_roles,
             ipc::commands::save_role,
+            ipc::commands::scaffold_role_context,
             ipc::commands::list_worktrees,
             ipc::commands::create_worktree,
             ipc::commands::archive_preview,

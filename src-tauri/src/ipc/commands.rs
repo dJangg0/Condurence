@@ -74,6 +74,14 @@ pub async fn save_role(repo_path: String, role: crate::roles::Role) -> AppResult
     crate::roles::save_new(&root, role)
 }
 
+/// Writes the context files the built-in roles lean on (AGENTS.md, docs/roles, skills, folders) where they
+/// are missing, never overwriting. Returns the paths it created.
+#[tauri::command]
+pub async fn scaffold_role_context(repo_path: String, role_ids: Option<Vec<String>>) -> AppResult<Vec<String>> {
+    let root = git::workspace_root(Path::new(&repo_path)).await?;
+    crate::roles::scaffold_role_context(&root, &role_ids.unwrap_or_default())
+}
+
 #[tauri::command]
 pub async fn save_graph(repo_path: String, graph: OrchestrationGraph) -> AppResult<()> {
     let root = git::workspace_root(Path::new(&repo_path)).await?;

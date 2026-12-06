@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "defaultWorktreeStrategy": "isolated",
+  "nodes": [
+    {
+      "id": "ceo",
+      "type": "agentNode",
+      "position": {
+        "x": 260.0,
+        "y": 40.0
+      },
+      "data": {
+        "name": "CEO / Architect",
+        "role": "Primary Orchestrator",
+        "provider": "claude",
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "skills": [
+          "spec-planner",
+          "task-router"
+        ],
+        "contextPaths": [
+          "AGENTS.md",
+          "docs/"
+        ],
+        "systemPrompt": "Decompose user goals into scoped tasks and delegate via MCP tools.",
+        "worktreeMode": "shared",
+        "access": "read-write",
+        "roleId": "ceo",
+        "status": "idle"
+      }
+    },
+    {
+      "id": "senior-dev",
+      "type": "agentNode",
+      "position": {
+        "x": 80.0,
+        "y": 260.0
+      },
+      "data": {
+        "name": "Senior Developer",
+        "role": "Implementation",
+        "provider": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": "medium",
+        "skills": [],
+        "contextPaths": [
+          "src/"
+        ],
+        "systemPrompt": "Implement the delegated task. Keep changes small and commit when done.",
+        "worktreeMode": "isolated",
+        "access": "read-write",
+        "roleId": "senior-developer",
+        "status": "idle"
+      }
+    },
+    {
+      "id": "debugger",
+      "type": "agentNode",
+      "position": {
+        "x": 440.0,
+        "y": 260.0
+      },
+      "data": {
+        "name": "Debugger & QA",
+        "role": "Verification",
+        "provider": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": "medium",
+        "skills": [],
+        "contextPaths": [
+          "tests/"
+        ],
+        "systemPrompt": "Check the delegated changes against their acceptance criteria and the gate output. Run the project's own checks yourself: install dependencies, typecheck, run the unit and end-to-end tests. Isolate each failure and report it with the command and its output. You may run commands freely but must not edit tracked files: send each fix back to the developer.",
+        "worktreeMode": "shared",
+        "access": "verify",
+        "roleId": "debugger-qa",
+        "status": "idle"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-ceo-senior-dev",
+      "source": "ceo",
+      "target": "senior-dev",
+      "data": {
+        "relationType": "delegates_to",
+        "maxRetries": 3,
+        "requiresApproval": false
+      }
+    },
+    {
+      "id": "e-senior-dev-debugger",
+      "source": "senior-dev",
+      "target": "debugger",
+      "data": {
+        "relationType": "verifies",
+        "maxRetries": 3,
+        "requiresApproval": false
+      }
+    },
+    {
+      "id": "e-debugger-ceo",
+      "source": "debugger",
+      "target": "ceo",
+      "data": {
+        "relationType": "escalates_to",
+        "maxRetries": 2,
+        "requiresApproval": true
+      }
+    }
+  ]
+}

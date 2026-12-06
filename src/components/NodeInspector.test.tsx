@@ -67,6 +67,14 @@ describe("NodeInspector roles", () => {
     expect(markup).toContain("does not exist in this repository");
   });
 
+  it("offers Set up role files only next to a missing context path", () => {
+    const warned = role({ warnings: ["context path 'tests/' does not exist in this repository"] });
+    const withButton = render(node({ roleId: "debugger-qa" }), { roles: [warned], onSetupRoleFiles: async () => undefined });
+    expect(withButton).toContain("Set up role files");
+    expect(render(node({ roleId: "debugger-qa" }), { roles: [role({})], onSetupRoleFiles: async () => undefined })).not.toContain("Set up role files");
+    expect(render(node({ roleId: "debugger-qa" }), { roles: [warned] })).not.toContain("Set up role files");
+  });
+
   it("flags a role that is gone, and a role file that could not be read", () => {
     const markup = render(node({ roleId: "ghost" }), { roles: [role({})], brokenRoles: ["oops.md: role 'oops' must start with a '---' header"] });
     expect(markup).toContain("ghost (missing)");

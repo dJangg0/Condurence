@@ -126,7 +126,7 @@ pub fn builtin_roles() -> Vec<Role> {
             "Implementation",
             ReadWrite,
             Isolated,
-            &[],
+            &["implementer"],
             &["src/"],
             "Implement the delegated task. Keep changes small and commit when done.",
         ),
@@ -136,7 +136,7 @@ pub fn builtin_roles() -> Vec<Role> {
             "Frontend implementation",
             ReadWrite,
             Isolated,
-            &[],
+            &["frontend-craft"],
             &["src/"],
             "Implement the delegated user-interface task: components, styles and their tests. Follow the project's existing patterns and design tokens, keep changes small, and commit when done.",
         ),
@@ -146,7 +146,7 @@ pub fn builtin_roles() -> Vec<Role> {
             "UI and UX design",
             ReadWrite,
             Isolated,
-            &[],
+            &["ui-design"],
             &["src/", "docs/"],
             "Design the delegated screen or flow and implement it in the project's own components. Keep it consistent with the existing look, handle empty, loading and error states, and commit when done.",
         ),
@@ -156,7 +156,7 @@ pub fn builtin_roles() -> Vec<Role> {
             "Verification",
             Verify,
             Shared,
-            &[],
+            &["qa-verifier"],
             &["tests/"],
             "Check the delegated changes against their acceptance criteria and the gate output. Run the project's own checks yourself: install dependencies, typecheck, run the unit and end-to-end tests. Isolate each failure and report it with the command and its output. You may run commands freely but must not edit tracked files: send each fix back to the developer.",
         ),
@@ -424,6 +424,116 @@ fn save_new_in(app_dir: Option<&Path>, root: &Path, role: Role) -> AppResult<Rol
     Ok(describe(root, role, source))
 }
 
+/// A path inside `root`, or an error. Absolute paths and `..` are refused, and so is a path whose
+/// nearest existing parent resolves (through a link, say) outside the repository.
+fn safe_join(root: &Path, relative: &str) -> AppResult<PathBuf> {
+    let p = Path::new(relative);
+    if relative.is_empty() || p.is_absolute() || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        crate::error::bail!("'{relative}' must stay inside the repository");
+    }
+    let joined = root.join(p);
+    let canonical_root = root.canonicalize()?;
+    let mut ancestor = joined.as_path();
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => break,
+        }
+    }
+    if !ancestor.canonicalize()?.starts_with(&canonical_root) {
+        crate::error::bail!("'{relative}' must stay inside the repository");
+    }
+    Ok(joined)
+}
+
+/// Writes `text` to `relative` only if nothing is there. Returns whether it was written.
+fn write_if_missing(root: &Path, relative: &str, text: &str, created: &mut Vec<String>) -> AppResult<()> {
+    let path = safe_join(root, relative)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    use std::io::Write;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(text.as_bytes())?;
+            created.push(relative.to_string());
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn agents_overview(roles: &[Role]) -> String {
+    let mut text = String::from(
+        "# Agents\n\nThis repository is worked on by a team of agents. Each has a role that sets its mandate, skills, context and access.\n\n## Roles\n\n",
+    );
+    for role in roles {
+        text.push_str(&format!(
+            "### {} (`{}`)\n\n- Summary: {}\n- Access: {}\n- Worktree: {}\n- Skills: {}\n- Context: {}\n- Mandate: {}\n- Details: docs/roles/{}.md\n\n",
+            role.name,
+            role.id,
+            role.summary,
+            access_name(role.access),
+            worktree_name(role.worktree_mode),
+            role.skills.join(", "),
+            role.context_paths.join(", "),
+            role.mandate,
+            role.id
+        ));
+    }
+    text.push_str(
+        "## How work flows\n\n1. The CEO / Architect breaks the goal into small tasks and delegates each one.\n2. Developers implement their task in their own worktree and commit.\n3. Debugger & QA verifies the change against its acceptance criteria and sends fixes back to the developer.\n4. Failures escalate to the CEO / Architect.\n\nSkills live in `.orchestrator/skills/<name>.md`. Edit them to fit this project.\n",
+    );
+    text
+}
+
+fn role_doc(role: &Role) -> String {
+    let mut text = format!("# {}\n\n{}\n\n## Mandate\n\n{}\n\n## Skills\n\n", role.name, role.summary, role.mandate);
+    if role.skills.is_empty() {
+        text.push_str("None.\n");
+    }
+    for skill in &role.skills {
+        text.push_str(&format!("- `{skill}`: .orchestrator/skills/{skill}.md\n"));
+    }
+    text
+}
+
+/// Writes the files the built-in roles lean on, for those in `role_ids` (all when empty): `AGENTS.md`,
+/// `docs/roles/<id>.md`, `.orchestrator/skills/<skill>.md` and any other missing context folder. Nothing that
+/// exists is touched, so running it again creates nothing. Returns the paths it created.
+pub fn scaffold_role_context(root: &Path, role_ids: &[String]) -> AppResult<Vec<String>> {
+    let roles: Vec<Role> = builtin_roles().into_iter().filter(|r| role_ids.is_empty() || role_ids.contains(&r.id)).collect();
+    if let Some(unknown) = role_ids.iter().find(|id| !roles.iter().any(|r| &r.id == *id)) {
+        crate::error::bail!("there is no built-in role '{unknown}'");
+    }
+    let mut created = Vec::new();
+    write_if_missing(root, "AGENTS.md", &agents_overview(&roles), &mut created)?;
+    for role in &roles {
+        write_if_missing(root, &format!("docs/roles/{}.md", role.id), &role_doc(role), &mut created)?;
+        for skill in &role.skills {
+            if let Some(text) = builtin_skill(skill) {
+                write_if_missing(root, &format!(".orchestrator/skills/{skill}.md"), &format!("{text}\n"), &mut created)?;
+            }
+        }
+    }
+    for role in &roles {
+        for path in &role.context_paths {
+            let trimmed = path.trim_end_matches('/');
+            let last = trimmed.rsplit('/').next().unwrap_or_default();
+            // A path with an extension and no trailing slash is a file, not a folder to make.
+            if path.ends_with('/') || !last.contains('.') {
+                let dir = safe_join(root, trimmed)?;
+                if !dir.exists() {
+                    std::fs::create_dir_all(&dir)?;
+                    write_if_missing(root, &format!("{trimmed}/.gitkeep"), "", &mut created)?;
+                }
+            }
+        }
+    }
+    Ok(created)
+}
+
 /// Checks the roles a topology uses before a run starts, so a run never starts with an agent whose role
 /// is missing or whose skills cannot be found. A node with no role is left alone.
 pub fn check_graph(root: &Path, graph: &OrchestrationGraph) -> AppResult<()> {
@@ -630,5 +740,43 @@ mod tests {
         // The same missing skill on a node with no role is not this check's business.
         graph.nodes[1].data.role_id = String::new();
         check_graph_in(None, dir.path(), &graph).unwrap();
+    }
+
+    #[test]
+    fn every_built_in_role_has_skills_that_resolve() {
+        for role in builtin_roles() {
+            assert!(!role.skills.is_empty(), "{} has no skills", role.id);
+            for skill in &role.skills {
+                assert!(builtin_skill(skill).is_some(), "{}: {skill}", role.id);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list_in(None, dir.path()).roles.iter().all(|r| r.problems.is_empty()));
+    }
+
+    #[test]
+    fn scaffolding_creates_missing_files_once_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = scaffold_role_context(dir.path(), &[]).unwrap();
+        for expected in ["AGENTS.md", "docs/roles/ceo.md", "docs/roles/debugger-qa.md", ".orchestrator/skills/implementer.md", ".orchestrator/skills/task-router.md", "src/.gitkeep", "tests/.gitkeep"] {
+            assert!(created.contains(&expected.to_string()), "{expected} in {created:?}");
+            assert!(dir.path().join(expected).is_file(), "{expected}");
+        }
+        assert!(!dir.path().join("docs/.gitkeep").exists(), "docs/ already has files");
+        assert!(list_in(None, dir.path()).roles.iter().all(|r| r.warnings.is_empty()));
+
+        std::fs::write(dir.path().join("AGENTS.md"), "mine").unwrap();
+        assert!(scaffold_role_context(dir.path(), &[]).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn scaffolding_refuses_unknown_roles_and_paths_outside_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(scaffold_role_context(dir.path(), &["ghost".into()]).is_err());
+        for bad in ["../x", "/etc/x", "a/../../x", ""] {
+            assert!(safe_join(dir.path(), bad).is_err(), "{bad}");
+        }
+        assert!(safe_join(dir.path(), "docs/roles/a.md").is_ok());
     }
 }
