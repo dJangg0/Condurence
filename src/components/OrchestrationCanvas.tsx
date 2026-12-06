@@ -163,6 +163,10 @@ export function OrchestrationCanvas({
     },
     [repoPath, loadRoles],
   );
+  const setupRoleFiles = useCallback(async () => {
+    await ipc.scaffoldRoleContext(repoPath);
+    await loadRoles();
+  }, [repoPath, loadRoles]);
   // On by default: the team runs commands without prompts, and the CEO asks its questions first, so the
   // user is asked once, up front, and then the work goes straight through. Untick it to be asked as it goes.
   const [unattended, setUnattended] = useState(true);
@@ -872,6 +876,7 @@ export function OrchestrationCanvas({
               roles={roles}
               brokenRoles={brokenRoles}
               onCreateRole={createRole}
+              onSetupRoleFiles={setupRoleFiles}
             />
           ) : selectedEdge ? (
             <EdgeInspector

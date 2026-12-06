@@ -56,6 +56,7 @@ export function NodeInspector({
   roles = [],
   brokenRoles = [],
   onCreateRole,
+  onSetupRoleFiles,
 }: {
   node: AgentFlowNode;
   onChange: (patch: Partial<AgentFlowNode["data"]>) => void;
@@ -66,10 +67,14 @@ export function NodeInspector({
   brokenRoles?: string[];
   /** Saves a new role in the app's roles folder. Rejects with the reason when it cannot. */
   onCreateRole?: (role: Role) => Promise<RoleInfo>;
+  /** Writes the role's missing context files, then refreshes the roles. Rejects with the reason when it cannot. */
+  onSetupRoleFiles?: () => Promise<void>;
 }) {
   const data = node.data;
   const warnings = nodeWarnings(data);
   const [creating, setCreating] = useState(false);
+  const [settingUp, setSettingUp] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
   const roleId = data.roleId ?? NO_ROLE;
   const current = roles.find((role) => role.id === roleId);
   // A role the agent names that is no longer there, such as a deleted file. Run start refuses it.
@@ -137,6 +142,33 @@ export function NodeInspector({
             </li>
           ))}
         </ul>
+      ) : null}
+      {current && onSetupRoleFiles && current.warnings.some((w) => w.includes("does not exist in this repository")) ? (
+        <div className="space-y-1">
+          <button
+            type="button"
+            disabled={settingUp}
+            onClick={async () => {
+              setSettingUp(true);
+              setSetupError(null);
+              try {
+                await onSetupRoleFiles();
+              } catch (error) {
+                setSetupError(String(error));
+              } finally {
+                setSettingUp(false);
+              }
+            }}
+            className="text-xs text-indigo-300 hover:text-indigo-200 disabled:opacity-50"
+          >
+            {settingUp ? "Setting up…" : "Set up role files"}
+          </button>
+          {setupError ? (
+            <div role="alert" className="text-[11px] text-red-300">
+              {setupError}
+            </div>
+          ) : null}
+        </div>
       ) : null}
       {brokenRoles.length > 0 ? (
         <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-300">

@@ -396,6 +396,26 @@ pub fn builtin_skill(name: &str) -> Option<&'static str> {
              once a plan exists, wait for dependencies to be accepted, and summarize each result \
              for the user instead of redoing the work yourself.",
         ),
+        "implementer" => Some(
+            "Read the task, the context paths and the repository's rule files (AGENTS.md, CLAUDE.md) before editing. \
+             Make the smallest change that meets the acceptance criteria, and add or adjust tests for it. \
+             Run the relevant checks, commit when they pass, and report the files you changed and the checks you ran with their results.",
+        ),
+        "frontend-craft" => Some(
+            "Build the interface from the project's existing components and design tokens before writing new ones. \
+             Keep it accessible (labels, roles, keyboard use, contrast), make the layout work at narrow and wide sizes, \
+             and add component tests for the states you touch. Run the typecheck and tests, then commit.",
+        ),
+        "ui-design" => Some(
+            "Design each screen with its empty, loading and error states, not only the filled one. \
+             Keep it consistent with the existing look, keep it accessible, and implement it in the project's own components \
+             instead of mock-ups. Note any new pattern you introduce so it can be reused.",
+        ),
+        "qa-verifier" => Some(
+            "Check each acceptance criterion one by one and say whether it holds. Run the typecheck, the unit tests and the end-to-end tests. \
+             For every failure write a minimal reproduction with the exact command and its output. \
+             Never edit tracked files: send each fix back to the developer, then re-check once it is made.",
+        ),
         _ => None,
     }
 }
