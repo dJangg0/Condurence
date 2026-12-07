@@ -9,23 +9,20 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 
 ## Quick start
 
-1. **Install the prerequisites** listed under [Requirements](#requirements). If you don't have Rust yet:
-
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   source "$HOME/.cargo/env"
-   ```
+1. **Set up your machine** for [macOS](#macos) or [Windows](#windows).
 
 2. **Install the agent CLIs you plan to use**, then sign in to each once from a terminal. Any install method works, as long as the binary is on your `PATH`:
 
    ```bash
    npm install -g @anthropic-ai/claude-code   # claude
    npm install -g @openai/codex               # codex
-   brew install --cask antigravity-cli        # agy (Gemini models)
    npm install -g opencode-ai                 # opencode
+   brew install --cask antigravity-cli        # agy (Gemini models), macOS
    ```
 
-3. **Clone and run:**
+   On Windows, install `agy` with Google's Windows instructions for the Antigravity CLI.
+
+3. **Clone and run** (Terminal on macOS, PowerShell on Windows):
 
    ```bash
    git clone https://github.com/dJangg0/Condurrence.git
@@ -34,20 +31,81 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
    pnpm tauri dev
    ```
 
-   The first run compiles the Rust dependencies, which can take several minutes. Later runs start in seconds, and a Condurence window opens.
+   The first run compiles the Rust dependencies, which can take several minutes. Later runs start in seconds, and a Condurence window opens. The build output goes to `src-tauri/target/` (several GB per checkout). Deleting that folder is safe: the next run rebuilds it.
 
 4. **Try it** on a git repository that has at least one commit, since a workspace branches from a commit:
    - **Workspaces:** open the repository, create a workspace from a branch name, then launch a Shell or an agent CLI inside it. The diff updates as files change.
-   - **Agent Orchestration:** a repository with no topology yet opens with a default one (CEO / Architect, Senior Developer, Debugger & QA). Edit it, press **Save** (⌘S) to write `.orchestrator/graph.json`, pick a root, enter a goal, and press **Run topology**. The root runs in an interactive terminal. Delegated agents appear as read-only streams, and you can inspect one by clicking its node. Approval gates appear in the run log panel.
+   - **Agent Orchestration:** a repository with no topology yet opens with a default one (CEO / Architect, Senior Developer, Debugger & QA). Edit it, press **Save** (⌘S, or Ctrl+S on Windows) to write `.orchestrator/graph.json`, pick a root, enter a goal, and press **Run topology**. The root runs in an interactive terminal. Delegated agents appear as read-only streams, and you can inspect one by clicking its node. Approval gates appear in the run log panel.
 
-## Requirements
+## Setup
 
-- Node.js 22+ and pnpm (`corepack enable`, or `brew install pnpm`)
-- Rust stable (`rustup`)
+### Requirements
+
+Both platforms need:
+
+- Node.js 22+ and pnpm (`corepack enable` sets up pnpm)
+- Rust stable, installed with `rustup`
 - git
-- macOS: Xcode Command Line Tools. Windows is not yet verified (see Status).
 - Provider CLIs for the agents you use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`. The Gemini provider runs Google's Antigravity CLI (`agy`), which replaced the Gemini CLI. Condurence wraps the CLIs you are already signed into; it does not call model APIs directly.
 - Optional: GitHub CLI (`gh`) for the GitHub connection in the header. Sign in from the app, or run `gh auth login` yourself. Condurence reads sign-in state through `gh` and never sees your token.
+
+### macOS
+
+1. Install the Xcode Command Line Tools, which provide the C compiler and linker Rust needs:
+
+   ```bash
+   xcode-select --install
+   ```
+
+2. Install Node.js, pnpm and git, for example with [Homebrew](https://brew.sh):
+
+   ```bash
+   brew install node git
+   corepack enable
+   ```
+
+3. Install Rust:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   ```
+
+4. Open a new terminal and check each tool: `node -v`, `pnpm -v`, `cargo -V`, `git --version`.
+
+Condurence imports your login shell's environment at startup, so CLIs installed through Homebrew, nvm, Volta or Cargo are found exactly as they are in your terminal.
+
+### Windows
+
+Windows 10 or 11, 64-bit.
+
+1. Install the **Microsoft C++ Build Tools**: download [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and select the **Desktop development with C++** workload. Rust uses its linker and Windows SDK.
+2. **WebView2** is built into Windows 10 (version 1803 and later) and Windows 11. On an older or stripped-down system, install the [Evergreen Bootstrapper](https://developer.microsoft.com/microsoft-edge/webview2/).
+3. Install Node.js, git and Rust. With `winget` in PowerShell:
+
+   ```powershell
+   winget install OpenJS.NodeJS.LTS
+   winget install Git.Git
+   winget install Rustlang.Rustup
+   ```
+
+   Or use the installers from [nodejs.org](https://nodejs.org), [git-scm.com](https://git-scm.com) and [rustup.rs](https://rustup.rs). Keep Rust's default `x86_64-pc-windows-msvc` toolchain.
+4. Open a **new** PowerShell window, so it picks up the new `PATH`, and enable pnpm:
+
+   ```powershell
+   corepack enable
+   ```
+
+   If this fails with a permission error, run PowerShell as administrator once for this command.
+5. Check each tool: `node -v`, `pnpm -v`, `cargo -V`, `git --version`.
+
+How Condurence behaves on Windows:
+
+- **Shell tab:** opens PowerShell 7 (`pwsh`) when installed, else Windows PowerShell, else `cmd.exe`.
+- **Agent CLIs:** found on your `PATH`, including npm's `.cmd` shims in `%APPDATA%\npm`. Restart Condurence after installing a CLI so it sees the new `PATH`.
+- **Gates:** run through `cmd.exe` (see [Gates and retries](#gates-and-retries)).
+- **Gemini sign-in:** each `agy` run links your `.gemini` credentials into its own home folder. Without Developer Mode, folders are linked as junctions and files as hard links, so no admin rights are needed.
+- **Your data:** `%USERPROFILE%\.condurence`.
 
 ## Run
 
@@ -85,7 +143,8 @@ A delegated agent's `completed` report is a claim. The repository's **gates** de
 - Gates run in order in the child's worktree, after the child has exited. They stop at the first failure.
 - A failing gate turns a `completed` report into `failed`. The gate's output is what the caller reads, and each gate run appears in the run log.
 - With no file there are no gates. A report is then taken as written.
-- Gate commands run through `sh -c`, with the same trust as the agent CLIs. Only commit commands you would run yourself.
+- Gate commands run through `sh -c` on macOS and Linux, and through `cmd.exe /c` on Windows, with the same trust as the agent CLIs. Only commit commands you would run yourself.
+- For a repository used on both, write commands the two shells share: `npm test`, `pnpm typecheck && pnpm test`. Shell syntax such as `;`, `export X=1` or `$VAR` works only in `sh`.
 
 Retries are counted per **task**, not per edge for the whole run:
 
@@ -143,6 +202,9 @@ cd src-tauri && cargo test --test orchestration_e2e live_eval -- --ignored --noc
 
 - **"'claude' was not found on your PATH":** Condurence imports your login shell's `PATH` at startup. Check that the CLI runs in a new terminal, then restart the app. To pin a binary instead, set `OPENCONDUCTOR_<PROVIDER>_BIN`, for example `OPENCONDUCTOR_CLAUDE_BIN=/path/to/claude pnpm tauri dev`. The providers are `CLAUDE`, `CODEX`, `AGY` (the Gemini provider) and `OPENCODE`. The GitHub CLI pins the same way, with `OPENCONDUCTOR_GH_BIN`.
 - **Rust build fails on macOS:** run `xcode-select --install`, then open a new terminal.
+- **`link.exe` not found, or "linker `link.exe` failed" on Windows:** the C++ Build Tools are missing. Install the **Desktop development with C++** workload (see [Windows](#windows)), then open a new terminal.
+- **`pnpm`, `cargo` or an agent CLI is not recognized on Windows:** the installer changed `PATH` after your terminal or Condurence started. Open a new PowerShell window, and restart Condurence.
+- **The window opens blank on Windows:** WebView2 is missing. Install the Evergreen Bootstrapper (see [Windows](#windows)).
 - **Port 1420 is in use:** another dev server is running. Stop it, because Vite is set to `strictPort`.
 - **Workspace creation fails in a new repository:** make at least one commit first.
 
@@ -169,7 +231,7 @@ Each delegated handoff runs headless in a visible PTY with an injected `report_t
 - **Provider adapters:** flags for Claude, Codex, Gemini and OpenCode were checked against each CLI's `--help` output and, for the environment variables, against the CLI sources. No live run against an authenticated subscription has been done yet.
 - **Permissions in delegated runs:** headless Claude uses `--permission-mode acceptEdits`, so shell commands such as test runs may be denied. Headless OpenCode uses `--auto`, and headless Antigravity uses `--dangerously-skip-permissions`, which auto-approve every permission request. Worktree isolation limits the blast radius, but this is a real trust decision.
 - **Gemini sign-in:** Google ended "Sign in with Google" for the Gemini CLI on June 18, 2026, so the Gemini provider now runs `agy`. Sign in by running `agy` once from a terminal. Each `agy` run gets an ephemeral `HOME` whose `.gemini` symlinks your credentials and merges Condurence's MCP bridge into `config/mcp_config.json`, so `plan_tasks` and `delegate_to_*` are available to an Antigravity CEO too. The `HOME` lookup was checked against `agy mcp list`.
-- **Windows:** type-checked for `x86_64-pc-windows-msvc` but not run. Process-tree teardown uses `taskkill /T` rather than Job Objects, and `.cmd` shims are launched through `cmd.exe`.
+- **Windows:** type-checked for `x86_64-pc-windows-msvc`, but not yet run on a Windows machine. Process-tree teardown uses `taskkill /T` rather than Job Objects, and `.cmd` shims are launched through `cmd.exe`.
 - **Resume:** a resumed run starts a new orchestrator session. The earlier conversation is not carried over, so the orchestrator relies on the summary the runtime gives it. The watchdog counts any terminal output as activity, so an agent that keeps redrawing a spinner while it is hung is not stopped.
 - **Escalation:** the root orchestrator is interactive, so `escalates_to` into the root starts a fresh headless instance of the root's provider with the escalation context.
 - **Merging:** squash-merged branches are not ancestors of their target, so `git branch -d` keeps them. Removing a workspace therefore never discards unmerged work.

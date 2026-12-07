@@ -58,6 +58,32 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
     which::which(name).ok()
 }
 
+/// The program and arguments for the terminal's plain shell: the user's login shell on Unix.
+#[cfg(unix)]
+pub fn interactive_shell() -> (String, Vec<String>) {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    (shell, vec!["-l".to_string()])
+}
+
+/// Windows has no `$SHELL` or login shell: PowerShell 7 when installed, else the Windows PowerShell
+/// every install ships, else `%COMSPEC%` (cmd.exe).
+#[cfg(windows)]
+pub fn interactive_shell() -> (String, Vec<String>) {
+    for name in ["pwsh", "powershell"] {
+        if let Some(path) = resolve_binary(name) {
+            return (path.to_string_lossy().into_owned(), vec!["-NoLogo".to_string()]);
+        }
+    }
+    let cmd = std::env::var("COMSPEC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cmd.exe".to_string());
+    (cmd, vec![])
+}
+
 /// Prefixes of the variable that pins a provider CLI. `CONDURENCE` is current. `OPENCONDUCTOR` is
 /// the app's earlier name and is still honoured, so a setup made before the rename keeps working.
 const PIN_PREFIXES: [&str; 2] = ["CONDURENCE", "OPENCONDUCTOR"];
@@ -80,7 +106,28 @@ pub fn resolve_provider(name: &str) -> Option<PathBuf> {
 /// a directory that does not hold the helper therefore starts Codex with no shell or MCP tools.
 /// The real executable sits next to its helper. Falls back to `path` if it cannot be resolved.
 pub fn installed_executable(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    match std::fs::canonicalize(path) {
+        Ok(real) => strip_verbatim(real),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// On Windows `canonicalize` returns a verbatim path (`\\?\C:\...`), which `cmd.exe` and the npm
+/// `.cmd` shims it runs do not accept. A plain drive path loses the prefix; anything else, such as
+/// a verbatim UNC path, is kept as it is.
+#[cfg(windows)]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let plain = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .map(PathBuf::from);
+    plain.unwrap_or(path)
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    path
 }
 
 #[cfg(unix)]

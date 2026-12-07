@@ -8,6 +8,9 @@
 //! { "gates": [ { "id": "test", "command": "npm test", "timeoutSec": 900 } ] }
 //! ```
 //!
+//! Each command runs in `sh -c` on macOS and Linux and in `cmd.exe /c` on Windows, so a command
+//! meant for both should stick to what the two share (`npm test`, `cargo test && pnpm build`).
+//!
 //! Gates run in order in the child's worktree and stop at the first failure. With no file, there
 //! are no gates and a report is taken as it was written.
 
@@ -140,10 +143,8 @@ async fn run_one(gate: &Gate, index: usize, cwd: &Path, scratch: &Path, cancel: 
         Err(error) => return failed(format!("cannot create the gate's log file: {error}"), false),
     };
 
-    let mut command = tokio::process::Command::new("sh");
+    let mut command = shell_command(&gate.command);
     command
-        .arg("-c")
-        .arg(&gate.command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
@@ -192,14 +193,34 @@ async fn run_one(gate: &Gate, index: usize, cwd: &Path, scratch: &Path, cancel: 
     }
 }
 
-/// Stops the gate's whole process group, so a test runner's workers do not outlive it.
+/// The gate's command line, run by `sh -c` on Unix.
+#[cfg(not(windows))]
+fn shell_command(line: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("sh");
+    command.arg("-c").arg(line);
+    command
+}
+
+/// The gate's command line, run by `cmd.exe /d /s /c` on Windows, which has no `sh`. The line is
+/// passed raw: cmd does not follow the usual argument quoting, and `/s` strips exactly the outer
+/// quotes added here, so `&&`, pipes and quoted paths work as they do typed at a prompt.
+#[cfg(windows)]
+fn shell_command(line: &str) -> tokio::process::Command {
+    let comspec = std::env::var("COMSPEC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cmd.exe".to_string());
+    let mut command = tokio::process::Command::new(comspec);
+    command.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\""));
+    command
+}
+
+/// Stops the gate's whole process tree, so a test runner's workers do not outlive it: the process
+/// group on Unix, `taskkill /T` on Windows.
 async fn stop_group(pid: Option<u32>) {
-    #[cfg(unix)]
     if let Some(pid) = pid {
         let _ = tokio::task::spawn_blocking(move || crate::pty::process_group::terminate_tree(pid, STOP_GRACE)).await;
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 fn read_tail(path: &Path) -> String {
