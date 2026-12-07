@@ -596,8 +596,13 @@ pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>, remote: Op
                 "Open a pull request for this branch into {base}.\n\
                  1. Run `git status` and `git log --oneline {remote}/{base}..HEAD` to see what the branch holds.\n\
                  2. Commit any uncommitted changes. Leave out files that should not be committed, such as secrets or build output.\n\
-                 3. Push the branch to `{remote}`, setting its upstream if it has none.\n\
-                 4. Open the PR with `gh pr create --base {base}`. Write the title and description yourself from the \
+                 3. If the branch has no upstream yet and its name is generic (the base branch, a placeholder such as \
+                 `oc/<id>/changes`, or a random workspace name), rename it with `git branch -m` to a short name \
+                 that summarizes the changes, like `feat/dark-mode-toggle` or `fix/login-redirect`: a `feat/`, \
+                 `fix/`, `refactor/`, `docs/` or `chore/` prefix, lowercase words joined by hyphens, under 40 characters. \
+                 Keep the name if it is already descriptive or already pushed.\n\
+                 4. Push the branch to `{remote}`, setting its upstream if it has none.\n\
+                 5. Open the PR with `gh pr create --base {base}`. Write the title and description yourself from the \
                  changes, not from the branch name.\n\
                  Do not merge the PR. When it is open, print its URL. If something blocks you, stop and say what."
             );
@@ -846,6 +851,8 @@ mod tests {
         assert!(pr.contains("gh pr create --base main"));
         assert!(pr.contains("## Repository PR preferences") && pr.ends_with("Create only one PR."));
         assert!(!task_prompt("create-pr", "main", None, None).unwrap().contains("PR preferences"));
+        let rename = task_prompt("create-pr", "main", None, None).unwrap();
+        assert!(rename.contains("git branch -m") && rename.contains("already pushed"));
         let upstream = task_prompt("create-pr", "main", None, Some("upstream")).unwrap();
         assert!(upstream.contains("upstream/main..HEAD") && upstream.contains("Push the branch to `upstream`"));
         assert!(!upstream.contains("origin"));
