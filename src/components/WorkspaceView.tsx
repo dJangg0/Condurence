@@ -6,13 +6,10 @@ import { DiffDetail, FileList } from "./DiffViewer";
 import { events, ipc, newSessionId } from "../lib/ipc";
 import type { AgentProvider, FileDiff, RepoGitSettings, WorktreeInfo } from "../types/orchestration";
 import type { PullRequestStatus } from "../types/pulls";
-import { prefilledDescription, pullButton, pullRequestTitleError, type PullAction, type PullButton, type PullRequestFieldValues } from "../lib/pullRequest";
-import { PullRequestFields } from "./PullRequestFields";
+import { pullButton, type PullAction, type PullButton } from "../lib/pullRequest";
 import { archiveResult, workspaceFolder } from "../lib/archive";
 import { DEFAULT_REPO_SETTINGS, baseBranchOf } from "../lib/repoSettings";
 import { sessionsIn, shownSession } from "../lib/terminals";
-import { openPullRequest } from "../lib/pullActions";
-import { workspaceCommitMessage } from "../lib/changes";
 
 type Notice = { tone: "info" | "error"; text: string };
 export type Session = { id: string; cwd: string; label: string };
@@ -108,8 +105,6 @@ export function WorkspaceView({
   const [prError, setPrError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
-  // The Create PR form, open while the user edits the title, description and context. Null: closed.
-  const [prForm, setPrForm] = useState<PullRequestFieldValues | null>(null);
   // The repository's Git settings: the base branch, the remote for pushes and PRs, and what archiving
   // and merging do. Read again if the repository changes.
   const [settings, setSettings] = useState<RepoGitSettings>(DEFAULT_REPO_SETTINGS);
@@ -185,10 +180,6 @@ export function WorkspaceView({
   // Every branch except the base can open a PR, including the main checkout's own feature branch.
   const activeBranch = activeWorktree?.branch ?? null;
   const prBranch = activeBranch && activeBranch !== base ? activeBranch : null;
-  // A form drafted for one branch must not be submitted for another.
-  useEffect(() => {
-    setPrForm(null);
-  }, [activePath, prBranch]);
 
   // GitHub's mergeability and checks change without any local event, so keep the PR state fresh
   // while this workspace is selected.
@@ -219,52 +210,34 @@ export function WorkspaceView({
     };
   }, [activePath, prBranch, settings.remote]);
 
-  /** Opens the Create PR form with the title and description the commits give, the repository's PR preferences first. */
-  const openPrForm = async () => {
+  /**
+   * Opens Claude in this workspace to create the PR. The repository's PR preferences are its
+   * instructions: it commits, pushes and writes the title and description following them. The PR
+   * status poll picks the new PR up once it is open.
+   */
+  const startCreatePr = async () => {
     if (!activePath || !prBranch) return;
-    try {
-      const draft = await ipc.getPullRequestDraft(activePath, prBranch, base, settings.remote);
-      setPrForm({ title: draft.title, description: prefilledDescription(settings.prPreferences, draft.body), context: "" });
-    } catch (error) {
-      setNotice({ tone: "error", text: String(error) });
+    // One Claude session creates the PR; a second one in the same worktree would duplicate its commits and push.
+    if (creatingPr) {
+      setNotice({ tone: "info", text: "Claude is already creating this PR. Close its Create PR tab to start over." });
+      return;
     }
-  };
-
-  /** Commits any pending edits, pushes the branch and opens the PR with the title and description the user wrote. */
-  const submitPr = async () => {
-    if (!activePath || !prBranch || !prForm) return;
-    setBusy(true);
+    const id = newSessionId();
     try {
-      // Pending edits are committed first, so the PR carries them. With nothing pending the commit is a no-op.
-      const pending = files.length;
-      const created = await openPullRequest({
-        worktreePath: activePath,
-        branch: prBranch,
-        base,
-        remote: settings.remote,
-        commitMessage: workspaceCommitMessage(files.map((file) => file.path)),
-        title: prForm.title,
-        description: prForm.description,
-        context: prForm.context,
-      });
-      setPr(created);
-      setPrForm(null);
-      onPullChanged();
-      const committed = pending > 0 ? `Committed ${pending} ${pending === 1 ? "file" : "files"} and opened` : "Opened";
-      setNotice({ tone: "info", text: `${committed} PR #${created.number}. Merge unlocks when the checks pass.` });
+      await ipc.startAgentTask(id, activePath, "create-pr", base, settings.prPreferences, settings.remote);
+      onSessionStart({ id, cwd: activePath, label: "Create PR" });
+      setNotice({ tone: "info", text: `Claude is creating the PR into ${base}, following the repository's PR preferences.` });
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
-    } finally {
-      setBusy(false);
     }
   };
 
   /** Runs whatever the PR button currently offers: open the create form, resolve conflicts, or merge. */
   const runPullAction = async (action: PullAction) => {
     if (!activePath || !prBranch) return;
-    // Create PR opens its form first, so the title and description can be edited before anything is pushed.
+    // Create PR hands the work to Claude, with the repository's PR preferences as its instructions.
     if (action === "create") {
-      await openPrForm();
+      await startCreatePr();
       return;
     }
     setBusy(true);
@@ -324,6 +297,7 @@ export function WorkspaceView({
 
   // Only this workspace's sessions get tabs. Sessions in other workspaces keep running untouched.
   const here = sessionsIn(sessions, activePath);
+  const creatingPr = here.some((session) => session.label === "Create PR");
   const shown = shownSession(sessions, activePath ? selectedSessionIds[activePath] : undefined, activePath);
 
   return (
@@ -358,7 +332,7 @@ export function WorkspaceView({
                 >
                   Review
                 </button>
-                <PullActionButton button={pullButton(pr, base)} busy={busy} onAction={(action) => void runPullAction(action)} />
+                <PullActionButton button={pullButton(pr, base)} busy={busy || (creatingPr && pr == null)} onAction={(action) => void runPullAction(action)} />
               </>
             ) : null}
             {activeWorktree && !activeWorktree.isMain ? (
@@ -385,33 +359,6 @@ export function WorkspaceView({
           </div>
         ) : null}
 
-        {prForm ? (
-          <div className="space-y-2.5 border-b border-indigo-500/30 bg-indigo-500/5 px-4 py-3">
-            <div className="text-xs text-zinc-200">
-              Open a PR into <span className="font-mono">{base}</span> from <span className="font-mono">{prBranch}</span>.
-              {files.length > 0 ? ` The ${files.length} pending ${files.length === 1 ? "change is" : "changes are"} committed first.` : ""}
-            </div>
-            <PullRequestFields values={prForm} onChange={setPrForm} disabled={busy} />
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => void submitPr()}
-                disabled={busy || pullRequestTitleError(prForm.title) !== null}
-                className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {busy ? "Creating PR…" : "Create PR"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setPrForm(null)}
-                disabled={busy}
-                className="rounded-md px-2.5 py-1 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : null}
 
         <div ref={rowRef} className="flex min-h-0 flex-1">
           <div className="shrink-0 overflow-y-auto" style={{ width: changesWidth }}>

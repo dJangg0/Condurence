@@ -7,7 +7,6 @@ import {
   prControl,
   runChangeCount,
   validBranchName,
-  workspaceCommitMessage,
 } from "./changes";
 import type { PullRequestStatus } from "../types/pulls";
 
@@ -179,19 +178,5 @@ describe("runChangeCount", () => {
       files: 1,
       workspaces: 1,
     });
-  });
-});
-
-describe("workspaceCommitMessage", () => {
-  it("names the one file that changed", () => {
-    expect(workspaceCommitMessage(["src/App.tsx"])).toBe("Update src/App.tsx");
-  });
-
-  it("counts the files when there are several", () => {
-    expect(workspaceCommitMessage(["a.ts", "b.ts", "c.ts"])).toBe("Update 3 files");
-  });
-
-  it("has a message even when nothing is listed", () => {
-    expect(workspaceCommitMessage([])).toBe("Update workspace");
   });
 });

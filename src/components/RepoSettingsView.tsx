@@ -203,7 +203,7 @@ export function ActionsPanel({
       />
       <PreferenceField
         label="Create PR preferences"
-        description="A new PR's description starts from this text, such as a template to fill in. The commit list follows it."
+        description="Sent to Claude as instructions when you press Create PR: how to commit, title and describe the PR. It is guidance for the agent, not text pasted into the PR."
         value={settings.prPreferences}
         onCommit={(text) => onChange({ prPreferences: text })}
       />

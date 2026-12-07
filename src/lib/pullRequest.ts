@@ -25,7 +25,7 @@ export function pullButton(pr: PullRequestStatus | null | undefined, base: strin
       label: "Create PR",
       action: "create",
       tone: "primary",
-      hint: `Commit any pending edits, push this branch and open a PR into ${base}`,
+      hint: `Open Claude to commit, push and open a PR into ${base}, following the repository's PR preferences`,
     };
   }
   if (pr.state === "MERGED") return { label: "Merged", action: null, tone: "muted", hint: `PR #${pr.number} is merged` };
@@ -61,11 +61,6 @@ export function pullRequestTitleError(title: string): string | null {
   if (!trimmed) return "The PR needs a title.";
   if (/[\r\n]/.test(trimmed) || trimmed.length > TITLE_LIMIT) return `A PR title is one line, at most ${TITLE_LIMIT} characters.`;
   return null;
-}
-
-/** The description a new PR starts with: the repository's PR preferences first, then the commits' draft. */
-export function prefilledDescription(preferences: string, draftBody: string): string {
-  return [preferences.trim(), draftBody.trim()].filter(Boolean).join("\n\n");
 }
 
 /** The body a PR is opened with: the description, then the user's extra context when there is some. */

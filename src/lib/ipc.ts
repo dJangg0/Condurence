@@ -91,10 +91,11 @@ export const ipc = {
   startAgentTask: (
     sessionId: string,
     worktreePath: string,
-    task: "review" | "resolve",
+    task: "review" | "resolve" | "create-pr",
     base: string,
     preferences: string | null = null,
-  ) => invoke<void>("start_agent_task", { sessionId, worktreePath, task, base, preferences }),
+    remote: string | null = null,
+  ) => invoke<void>("start_agent_task", { sessionId, worktreePath, task, base, preferences, remote }),
   getGitDiff: (worktreePath: string) => invoke<FileDiff[]>("get_git_diff", { worktreePath }),
   getBranchDiff: (worktreePath: string, base: string) => invoke<FileDiff[]>("get_branch_diff", { worktreePath, base }),
   listWorktreeFiles: (worktreePath: string) => invoke<FileListing>("list_worktree_files", { worktreePath }),

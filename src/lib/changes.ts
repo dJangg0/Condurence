@@ -29,16 +29,6 @@ export function commitMessageFor(goal: string): string {
   return `Agent changes: ${short || "orchestration run"}`;
 }
 
-/**
- * Commit message for a workspace's pending edits, which have no run goal to describe them. It names the
- * file when there is only one, and counts the files otherwise.
- */
-export function workspaceCommitMessage(paths: readonly string[]): string {
-  if (paths.length === 0) return "Update workspace";
-  if (paths.length === 1) return `Update ${paths[0]}`;
-  return `Update ${paths.length} files`;
-}
-
 export type PrItemId =
   | "create"
   | "commit-and-create"
