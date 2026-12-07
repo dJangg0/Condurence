@@ -921,6 +921,8 @@ struct Launched {
     /// An agent that may not change what it works on: its access, and its worktree as it was before it
     /// started, to check it was left alone.
     access_snapshot: Option<(AccessLevel, String)>,
+    /// The worktree's commit before the agent started, so its diff still shows work it committed itself.
+    base: Option<String>,
 }
 
 pub struct Router {
@@ -1299,7 +1301,7 @@ impl Router {
                 ));
             }
         };
-        let Launched { instance, session, worktree, report_rx, result_file, session_files, access_snapshot } = launched;
+        let Launched { instance, session, worktree, report_rx, result_file, session_files, access_snapshot, base } = launched;
         self.set_status(run, target_id, NodeStatus::Running, None, Some(session.id.clone()));
         run.instance_started(target_id);
 
@@ -1321,7 +1323,7 @@ impl Router {
         remove_session_files(&guard.files);
         let others_running = run.instance_ended(target_id) > 0;
         // The diff is taken before the gates run, so it shows the agent's work and nothing else.
-        let stat = diff_stat(&worktree).await;
+        let stat = diff_stat(&worktree, base.as_deref()).await;
         // A read-only agent must leave the worktree as it found it, and a verifying one must leave its tracked
         // files as it found them, whatever it reported. This is checked for every provider.
         let outcome = match access_snapshot {
@@ -1398,6 +1400,7 @@ impl Router {
         let target_id = target.id.as_str();
         let instance_id = format!("{target_id}.{instance_no}");
         let worktree = self.provision_worktree(run, parent, target).await?;
+        let base = head_commit(&worktree).await;
 
         let path: Vec<String> = parent
             .chain
@@ -1450,6 +1453,7 @@ impl Router {
                 result_file,
                 session_files,
                 access_snapshot,
+                base,
             }),
             Err(error) => {
                 run.instances.remove(&instance_id);
@@ -2946,13 +2950,24 @@ fn relation_label(relation: RelationType) -> &'static str {
     }
 }
 
-async fn diff_stat(worktree: &Path) -> String {
-    let has_head = cmd::raw(worktree, &["rev-parse", "--verify", "-q", "HEAD"])
+/// The worktree's current commit, or `None` when it has none yet.
+async fn head_commit(worktree: &Path) -> Option<String> {
+    cmd::run(worktree, &["rev-parse", "--verify", "-q", "HEAD"])
         .await
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    let base = if has_head { "HEAD" } else { EMPTY_TREE };
-    cmd::run(worktree, &["diff", "--stat", base])
+        .ok()
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+/// What the agent changed since `base`, the commit its worktree was on when it started: what it
+/// committed and what it left uncommitted. Agents often commit their own work, and a diff against the
+/// current HEAD alone would then show nothing.
+async fn diff_stat(worktree: &Path, base: Option<&str>) -> String {
+    let base = match base {
+        Some(base) => base.to_string(),
+        None => head_commit(worktree).await.unwrap_or_else(|| EMPTY_TREE.to_string()),
+    };
+    cmd::run(worktree, &["diff", "--stat", base.as_str()])
         .await
         .unwrap_or_default()
         .trim()
@@ -3658,6 +3673,35 @@ mod tests {
         });
         assert!(isolated.is_ok(), "an isolated agent has its own worktree");
         drop(writer);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[tokio::test]
+    async fn the_diff_stat_shows_work_the_agent_committed_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("app.css"), "a {}\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        let base = head_commit(dir.path()).await;
+
+        std::fs::write(dir.path().join("app.css"), "a { color: red }\n").unwrap();
+        git_in(dir.path(), &["commit", "-q", "-am", "agent work"]);
+        std::fs::write(dir.path().join("extra.css"), "b {}\n").unwrap();
+        git_in(dir.path(), &["add", "extra.css"]);
+
+        let stat = diff_stat(dir.path(), base.as_deref()).await;
+        assert!(stat.contains("app.css"), "the committed change shows: {stat}");
+        assert!(stat.contains("extra.css"), "the uncommitted change shows: {stat}");
     }
 
     #[tokio::test]
