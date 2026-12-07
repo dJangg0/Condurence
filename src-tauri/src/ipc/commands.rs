@@ -315,17 +315,6 @@ pub async fn create_pull_request(
     .await
 }
 
-/// The title and description a new PR of this branch starts from.
-#[tauri::command]
-pub async fn get_pull_request_draft(
-    worktree_path: String,
-    branch: String,
-    base: String,
-    remote: String,
-) -> AppResult<pulls::PullRequestDraft> {
-    pulls::draft(Path::new(&worktree_path), &branch, &base, &remote).await
-}
-
 #[tauri::command]
 pub async fn merge_pull_request(worktree_path: String, branch: String, remote: String) -> AppResult<pulls::PullRequestStatus> {
     pulls::merge(gh_binary().as_deref(), Path::new(&worktree_path), &branch, &remote).await

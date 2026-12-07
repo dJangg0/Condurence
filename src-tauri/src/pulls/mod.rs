@@ -244,38 +244,6 @@ pub async fn list(gh: Option<&Path>, repo: &Path, remote: &str) -> AppResult<Vec
     parse_list(&output.stdout)
 }
 
-/// The title and description a new PR starts from, read from the branch's commits.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PullRequestDraft {
-    pub title: String,
-    pub body: String,
-}
-
-/// The default title and description for a branch with these commit subjects, oldest first. One commit
-/// names the PR after itself. Several commits take the branch name, and list each subject in the body.
-pub fn draft_from_subjects(branch: &str, subjects: &[&str]) -> PullRequestDraft {
-    match subjects {
-        [only] => PullRequestDraft { title: (*only).to_string(), body: String::new() },
-        _ => PullRequestDraft {
-            title: branch.to_string(),
-            body: subjects.iter().map(|subject| format!("- {subject}")).collect::<Vec<_>>().join("\n"),
-        },
-    }
-}
-
-/// The title and description a new PR of this branch starts from. Reads the branch's commits since the
-/// base, so the draft matches what `gh pr create --fill` would have written.
-pub async fn draft(worktree: &Path, branch: &str, base: &str, remote: &str) -> AppResult<PullRequestDraft> {
-    validate_branch(branch)?;
-    validate_branch(base)?;
-    validate_branch(remote)?;
-    let range = format!("{remote}/{base}..{branch}");
-    let log = git::cmd::run(worktree, &["log", "--reverse", "--format=%s", range.as_str()]).await.unwrap_or_default();
-    let subjects: Vec<&str> = log.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    Ok(draft_from_subjects(branch, &subjects))
-}
-
 /// The most characters a PR title may hold. GitHub accepts longer ones, but a title that long is not a title.
 const PR_TITLE_CHARS: usize = 256;
 
@@ -869,16 +837,6 @@ mod tests {
         let long = ReviewContext { committed: true, focus: Some("x".repeat(50_000)), ..ReviewContext::default() };
         let text = review_prompt("origin/main", &long).unwrap();
         assert!(text.len() < 10_000, "free text is capped, got {} bytes", text.len());
-    }
-
-    #[test]
-    fn a_draft_names_a_single_commit_after_itself_and_lists_several() {
-        assert_eq!(draft_from_subjects("aatrox", &["Fix login"]), PullRequestDraft { title: "Fix login".into(), body: String::new() });
-        assert_eq!(
-            draft_from_subjects("aatrox", &["Add a", "Add b"]),
-            PullRequestDraft { title: "aatrox".into(), body: "- Add a\n- Add b".into() }
-        );
-        assert_eq!(draft_from_subjects("aatrox", &[]), PullRequestDraft { title: "aatrox".into(), body: String::new() });
     }
 
     #[test]

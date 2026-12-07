@@ -7,9 +7,7 @@ import { TerminalPane } from "./TerminalPane";
 import { ipc, newSessionId } from "../lib/ipc";
 import { watchWorkspaceDirty } from "../lib/workspaceWatch";
 import { ACTION_PROVIDER_LABELS, actionAgent, describeActionAgent, readPreferences, type ActionAgent } from "../lib/preferences";
-import { pullRequestTitleError, type PullRequestFieldValues } from "../lib/pullRequest";
-import { changedPaths, commitMessageFor, defaultBranchName, prControl, validBranchName, type PrItemId } from "../lib/changes";
-import { PullRequestFields } from "./PullRequestFields";
+import { changedPaths, defaultBranchName, prControl, validBranchName, type PrItemId } from "../lib/changes";
 import { DEFAULT_REPO_SETTINGS, baseBranchOf } from "../lib/repoSettings";
 import {
   canStartReview,
@@ -70,8 +68,8 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   const [confirming, setConfirming] = useState(false);
   // The branch that work on the base branch moves to, editable in the confirmation.
   const [newBranch, setNewBranch] = useState("");
-  // The form that moves work on the base branch onto a new branch for its PR: title, description and context.
-  const [prFields, setPrFields] = useState<PullRequestFieldValues>({ title: "", description: "", context: "" });
+  // Optional notes for the Create PR agent when work on the base branch moves to a new branch. The agent writes the title and description.
+  const [prNotes, setPrNotes] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -300,28 +298,6 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     }
   };
 
-  // Opening a PR form reads the draft title and description from the branch's commits.
-  useEffect(() => {
-    if (!confirming || !branch) return;
-    // On the base branch the PR comes from a new branch, so the base has no commits of its own to draft from.
-    if (branch === base) {
-      setPrFields({ title: commitMessageFor(run.goal), description: "", context: "" });
-      return;
-    }
-    let cancelled = false;
-    ipc
-      .getPullRequestDraft(selectedPath, branch, base, settings.remote)
-      .then((draft) => {
-        if (!cancelled) setPrFields({ title: draft.title, description: draft.body, context: "" });
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled) setError(String(reason));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [confirming, branch, selectedPath, base, settings.remote, run.goal]);
-
   /**
    * Opens the Create PR agent (Settings → Actions) in this workspace to create the PR, in the panel's terminal. The repository's PR
    * preferences are its instructions: it commits pending edits, pushes, and writes the title and
@@ -335,13 +311,11 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     setError(null);
     try {
       const sessionId = newSessionId();
-      // Work on the base branch moves to a new branch first; the form's title and description are suggestions.
+      // Work on the base branch moves to a new branch first. The user's notes inform the description; the agent writes it.
       const task = startOn
         ? [
             `This work is on ${base}. First move it to a new branch with \`git switch -c ${startOn}\`, leaving ${base} unchanged, then continue.`,
-            prFields.title.trim() ? `Suggested PR title: ${prFields.title.trim()}` : "",
-            prFields.description.trim() ? `Suggested PR description:\n${prFields.description.trim()}` : "",
-            prFields.context.trim() ? `Additional context for the description:\n${prFields.context.trim()}` : "",
+            prNotes.trim() ? `Notes from the user to take into account in the PR description:\n${prNotes.trim()}` : "",
           ]
             .filter(Boolean)
             .join("\n\n")
@@ -366,6 +340,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     else if (id === "resolve") void resolvePr();
     else if (id === "branch-and-create") {
       setNewBranch(defaultBranchName(run.id));
+      setPrNotes("");
       setConfirming(true);
     }
     else if (id === "copy-link" && pr) void copy(pr.url, "PR link");
@@ -511,10 +486,9 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
           onName={setNewBranch}
           committedCount={committedCount}
           uncommitted={uncommitted ?? []}
-          message={commitMessageFor(run.goal)}
           busy={busy}
-          fields={prFields}
-          onFields={setPrFields}
+          notes={prNotes}
+          onNotes={setPrNotes}
           onConfirm={() => void createPrWithAgent(newBranch.trim())}
           onCancel={() => setConfirming(false)}
         />
@@ -595,10 +569,9 @@ function StartBranchConfirm({
   onName,
   committedCount,
   uncommitted,
-  message,
   busy,
-  fields,
-  onFields,
+  notes,
+  onNotes,
   onConfirm,
   onCancel,
 }: {
@@ -608,14 +581,13 @@ function StartBranchConfirm({
   onName: (name: string) => void;
   committedCount: number;
   uncommitted: FileDiff[];
-  message: string;
   busy: boolean;
-  fields: PullRequestFieldValues;
-  onFields: (next: PullRequestFieldValues) => void;
+  notes: string;
+  onNotes: (notes: string) => void;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const valid = validBranchName(name.trim()) && pullRequestTitleError(fields.title) === null;
+  const valid = validBranchName(name.trim());
   const count = uncommitted.length;
   return (
     <div className="space-y-2.5 border-b border-indigo-500/30 bg-indigo-500/5 px-4 py-3">
@@ -650,19 +622,28 @@ function StartBranchConfirm({
                 </li>
               ))}
             </ul>
-            <div className="truncate pl-4 text-[10px] text-zinc-500" title={message}>
-              Message: {message}
-            </div>
           </li>
         ) : null}
         <li>
-          Push it to <span className="font-mono">{remote}</span> and open a PR into <span className="font-mono">{base}</span>.
+          Push it to <span className="font-mono">{remote}</span> and open a PR into <span className="font-mono">{base}</span>. The agent
+          writes the commit message, PR title and description from the changes.
         </li>
       </ol>
       <div className="text-[11px] text-zinc-500">
         Your local <span className="font-mono">{base}</span> is not changed, but this checkout moves onto the new branch.
       </div>
-      <PullRequestFields values={fields} onChange={onFields} disabled={busy} />
+      <label className="block text-[11px] text-zinc-400">
+        Notes for the agent <span className="text-zinc-600">(optional)</span>
+        <textarea
+          aria-label="Notes for the agent"
+          value={notes}
+          onChange={(event) => onNotes(event.target.value)}
+          disabled={busy}
+          rows={2}
+          placeholder="Anything reviewers should know, for the PR description"
+          className="mt-0.5 w-full resize-y rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-indigo-500 disabled:opacity-60"
+        />
+      </label>
       <div className="flex gap-2">
         <PrButton onClick={onConfirm} disabled={busy || !valid}>
           {busy ? "Working…" : count > 0 ? "Create branch, commit & open PR" : "Create branch & open PR"}

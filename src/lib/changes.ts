@@ -22,13 +22,6 @@ export function changeAction(input: {
   return input.changedFiles > 0 ? "commit-and-create" : "create";
 }
 
-/** Commit message for an agent's uncommitted edits: the run's goal on the first line. */
-export function commitMessageFor(goal: string): string {
-  const line = goal.trim().split("\n")[0] ?? "";
-  const short = line.length > 72 ? `${line.slice(0, 71)}…` : line;
-  return `Agent changes: ${short || "orchestration run"}`;
-}
-
 export type PrItemId =
   | "create"
   | "commit-and-create"
