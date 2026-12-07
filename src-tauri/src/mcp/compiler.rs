@@ -706,7 +706,7 @@ pub fn invocation_full(
             Ok(Invocation {
                 program: provider.binary().into(),
                 args,
-                env: vec![("HOME".into(), home.to_string_lossy().into_owned())],
+                env: home_env(&home),
                 result_file: None,
                 cleanup: agy_cleanup,
             })
@@ -758,6 +758,17 @@ pub fn invocation_full(
             })
         }
     }
+}
+
+/// The variables that move a child's home directory to `home`. Windows programs find the home
+/// directory through `USERPROFILE`, not `HOME`, so both are set there.
+fn home_env(home: &Path) -> Vec<(String, String)> {
+    let value = home.to_string_lossy().into_owned();
+    let mut env = vec![("HOME".to_string(), value.clone())];
+    if cfg!(windows) {
+        env.push(("USERPROFILE".to_string(), value));
+    }
+    env
 }
 
 /// Builds the ephemeral HOME for one `agy` (Antigravity CLI) instance. `agy` reads MCP
@@ -845,10 +856,29 @@ fn link_into(source: &Path, link: &Path) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn link_into(_source: &Path, _link: &Path) -> AppResult<()> {
-    // Windows symlinks need extra privileges. Without them the child starts signed out of
-    // Gemini; this is a documented limitation rather than a silent copy of credentials.
+/// Windows: a symlink needs Developer Mode or admin rights, so without them a folder becomes a
+/// junction and a file a hard link, neither of which needs either. Credentials are still shared
+/// rather than copied. If even that fails (a file on another volume), the entry is skipped and the
+/// child starts signed out of Gemini, rather than holding a copy of the credentials.
+#[cfg(windows)]
+fn link_into(source: &Path, link: &Path) -> AppResult<()> {
+    if std::fs::symlink_metadata(link).is_ok() {
+        return Ok(());
+    }
+    if source.is_dir() {
+        if std::os::windows::fs::symlink_dir(source, link).is_err() {
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(source)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    } else if std::os::windows::fs::symlink_file(source, link).is_err() {
+        let _ = std::fs::hard_link(source, link);
+    }
     Ok(())
 }
 

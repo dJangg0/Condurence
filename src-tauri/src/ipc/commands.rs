@@ -471,8 +471,7 @@ pub fn spawn_agent_pty(
         crate::error::bail!("'{cwd}' is not a directory");
     }
     let (program, args) = if provider == "shell" {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        (shell, vec!["-l".to_string()])
+        resolver::interactive_shell()
     } else {
         let parsed = parse_provider(&provider)?;
         let binary = resolver::resolve_provider(parsed.binary()).ok_or_else(|| {
