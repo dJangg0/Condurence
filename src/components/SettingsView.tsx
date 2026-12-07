@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { PlayIcon, RefreshIcon, TerminalIcon } from "./icons";
+import { ModelPicker } from "./ModelPicker";
 import { SignInDialog, startProviderSignIn } from "./SignInDialog";
 import type { Connections } from "../lib/connections";
+import { ACTIONS, ACTION_EFFORT_LEVELS, type ActionAgent, type ActionId, type Preferences } from "../lib/preferences";
 import type { ProviderAuth } from "../types/providers";
 
 type AgentTab = {
@@ -22,8 +24,19 @@ const AGENTS: AgentTab[] = [
 const BUTTON_QUIET =
   "flex items-center gap-2 rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50";
 
-/** Settings page. Today it holds the Agents tab: sign-in state and the executable for each agent CLI. */
-export function SettingsView({ connections }: { connections: Connections }) {
+/**
+ * Settings page: the Agents tabs (sign-in state and the executable for each agent CLI), then the
+ * model each action runs with.
+ */
+export function SettingsView({
+  connections,
+  preferences,
+  onPreferencesChange,
+}: {
+  connections: Connections;
+  preferences: Preferences;
+  onPreferencesChange: (patch: Partial<Preferences>) => void;
+}) {
   const [tab, setTab] = useState(AGENTS[0].id);
   const [signIn, setSignIn] = useState<{ sessionId: string; title: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +136,8 @@ export function SettingsView({ connections }: { connections: Connections }) {
             <ExecutableInfo status={status} variable={agent.pathVariable} installHint={agent.id} />
           </div>
         </section>
+
+        <ActionModels preferences={preferences} onChange={onPreferencesChange} />
       </div>
 
       {signIn ? <SignInDialog title={signIn.title} sessionId={signIn.sessionId} onDone={finishSignIn} /> : null}
@@ -175,5 +190,52 @@ function ExecutableInfo({
         launching Condurence.
       </p>
     </>
+  );
+}
+
+/** The Claude model and reasoning effort each action runs with, in every repository. */
+export function ActionModels({
+  preferences,
+  onChange,
+}: {
+  preferences: Preferences;
+  onChange: (patch: Partial<Preferences>) => void;
+}) {
+  const set = (id: ActionId, patch: Partial<ActionAgent>) =>
+    onChange({ actions: { ...preferences.actions, [id]: { ...preferences.actions[id], ...patch } } });
+  return (
+    <section className="mt-12 border-t border-zinc-800 pt-8">
+      <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">Actions</h1>
+      <p className="mt-1 text-xs text-zinc-500">
+        The Claude model and reasoning effort each action runs with, in every repository. Default leaves the choice to
+        Claude Code.
+      </p>
+      {ACTIONS.map((action) => (
+        <div key={action.id} className="mt-6 space-y-2 border-t border-zinc-800 pt-6 first-of-type:border-t-0">
+          <h2 className="text-sm font-medium text-zinc-100">{action.label}</h2>
+          <p className="text-xs text-zinc-500">{action.description}</p>
+          <div role="group" aria-label={`${action.label} agent`} className="grid max-w-xl grid-cols-[1fr_10rem] gap-3 pt-1">
+            <ModelPicker
+              provider="claude"
+              value={preferences.actions[action.id].model}
+              onChange={(model) => set(action.id, { model: model.trim() })}
+            />
+            <select
+              aria-label={`${action.label} reasoning effort`}
+              value={preferences.actions[action.id].effort}
+              onChange={(event) => set(action.id, { effort: event.target.value })}
+              className="h-fit rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm text-zinc-100 outline-none focus:border-indigo-500"
+            >
+              <option value="">Default effort</option>
+              {ACTION_EFFORT_LEVELS.map((level) => (
+                <option key={level} value={level}>
+                  {level}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      ))}
+    </section>
   );
 }

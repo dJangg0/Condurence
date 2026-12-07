@@ -341,7 +341,8 @@ pub async fn sync_with_base(
     pulls::sync_with_base(Path::new(&worktree_path), &branch, &base, &remote).await
 }
 
-/// Opens Claude in the workspace on a `review` or `resolve` prompt. The prompt is built in the
+/// Opens Claude in the workspace on a `review`, `resolve` or `create-pr` prompt, with the chosen
+/// model and reasoning effort when given (empty or absent leaves each to Claude Code's default). The prompt is built in the
 /// backend from a fixed template, so the frontend never supplies agent instructions.
 #[tauri::command]
 pub fn start_agent_task(
@@ -352,6 +353,8 @@ pub fn start_agent_task(
     base: String,
     preferences: Option<String>,
     remote: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
 ) -> AppResult<()> {
     let claude = resolver::resolve_provider("claude")
         .ok_or_else(|| AppError::msg("'claude' was not found on your PATH"))?;
@@ -360,12 +363,14 @@ pub fn start_agent_task(
         crate::error::bail!("'{worktree_path}' is not a directory");
     }
     let prompt = pulls::task_prompt(&task, &base, preferences.as_deref(), remote.as_deref())?;
+    let mut args = pulls::agent_args(model.as_deref(), effort.as_deref())?;
+    args.push(prompt);
     runtime.db.record_pty_session(&session_id, None, None, &cwd, "claude", now_ms())?;
     runtime.pty.spawn(SpawnSpec {
         session_id,
         cwd,
         program: claude.to_string_lossy().into_owned(),
-        args: vec![prompt],
+        args,
         env: vec![],
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
@@ -383,6 +388,8 @@ pub fn start_review(
     base: String,
     agent: String,
     context: pulls::ReviewContext,
+    model: Option<String>,
+    effort: Option<String>,
 ) -> AppResult<()> {
     let provider = parse_provider(&agent)?;
     if !matches!(provider, AgentProvider::Claude | AgentProvider::Codex) {
@@ -395,12 +402,18 @@ pub fn start_review(
         crate::error::bail!("'{worktree_path}' is not a directory");
     }
     let prompt = pulls::review_prompt(&base, &context)?;
+    // The review model and effort in Settings are Claude's; a Codex review keeps Codex's defaults.
+    let mut args = match provider {
+        AgentProvider::Claude => pulls::agent_args(model.as_deref(), effort.as_deref())?,
+        _ => Vec::new(),
+    };
+    args.push(prompt);
     runtime.db.record_pty_session(&session_id, None, None, &cwd, provider.binary(), now_ms())?;
     runtime.pty.spawn(SpawnSpec {
         session_id,
         cwd,
         program: program.to_string_lossy().into_owned(),
-        args: vec![prompt],
+        args,
         env: vec![],
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,

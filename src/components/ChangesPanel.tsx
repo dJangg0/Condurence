@@ -6,6 +6,7 @@ import { RefreshIcon } from "./icons";
 import { TerminalPane } from "./TerminalPane";
 import { ipc, newSessionId } from "../lib/ipc";
 import { watchWorkspaceDirty } from "../lib/workspaceWatch";
+import { actionAgent } from "../lib/preferences";
 import { pullRequestTitleError, type PullRequestFieldValues } from "../lib/pullRequest";
 import { changedPaths, commitMessageFor, defaultBranchName, prControl, validBranchName, type PrItemId } from "../lib/changes";
 import { PullRequestFields } from "./PullRequestFields";
@@ -285,7 +286,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
       const outcome = await ipc.syncWithBase(selectedPath, branch, base, settings.remote);
       if (outcome.conflicts.length > 0) {
         const sessionId = newSessionId();
-        await ipc.startAgentTask(sessionId, selectedPath, "resolve", base);
+        await ipc.startAgentTask(sessionId, selectedPath, "resolve", base, null, null, actionAgent("createPr"));
         setReview({ sessionId, label: "Resolve · conflicts" });
         setReviewHidden(false);
         setError(`${outcome.message} Conflicts: ${outcome.conflicts.join(", ")}.`);
@@ -346,7 +347,15 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
             .join("\n\n")
         : "";
       const preferences = [task, settings.prPreferences.trim()].filter(Boolean).join("\n\n") || null;
-      await ipc.startAgentTask(sessionId, selectedPath, "create-pr", base, preferences, settings.remote);
+      await ipc.startAgentTask(
+        sessionId,
+        selectedPath,
+        "create-pr",
+        base,
+        preferences,
+        settings.remote,
+        actionAgent("createPr"),
+      );
       setConfirming(false);
       setWorktreesVersion((current) => current + 1);
       setReview({ sessionId, label: "Create PR · claude" });
@@ -381,7 +390,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     setError(null);
     try {
       const handoffs = handoffSummary(transcript, nameOf);
-      await ipc.startReview(sessionId, selectedPath, settings.baseRef, options.agent, reviewContextFor(options, run.goal, handoffs, settings.reviewPreferences));
+      await ipc.startReview(sessionId, selectedPath, settings.baseRef, options.agent, reviewContextFor(options, run.goal, handoffs, settings.reviewPreferences), actionAgent("review"));
       setReview({ sessionId, label: `Review · ${options.agent}` });
       setReviewHidden(false);
       setReviewOpen(false);

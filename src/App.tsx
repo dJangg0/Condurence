@@ -399,7 +399,7 @@ export default function App() {
         </main>
         {settingsOpen ? (
           <main className="absolute inset-0 min-w-0 bg-zinc-950">
-            <SettingsView connections={connections} />
+            <SettingsView connections={connections} preferences={preferences} onPreferencesChange={updatePreferences} />
           </main>
         ) : repoSettingsFor ? (
           <main className="absolute inset-0 min-w-0 bg-zinc-950">

@@ -95,7 +95,8 @@ export const ipc = {
     base: string,
     preferences: string | null = null,
     remote: string | null = null,
-  ) => invoke<void>("start_agent_task", { sessionId, worktreePath, task, base, preferences, remote }),
+    agent: { model: string | null; effort: string | null } = { model: null, effort: null },
+  ) => invoke<void>("start_agent_task", { sessionId, worktreePath, task, base, preferences, remote, ...agent }),
   getGitDiff: (worktreePath: string) => invoke<FileDiff[]>("get_git_diff", { worktreePath }),
   getBranchDiff: (worktreePath: string, base: string) => invoke<FileDiff[]>("get_branch_diff", { worktreePath, base }),
   listWorktreeFiles: (worktreePath: string) => invoke<FileListing>("list_worktree_files", { worktreePath }),
@@ -104,8 +105,14 @@ export const ipc = {
   /** Saves a file of the workspace: any listed file, or a `.env` file. */
   writeWorktreeFile: (worktreePath: string, path: string, content: string, expectedModified: number | null) =>
     invoke<number>("write_worktree_file", { worktreePath, path, content, expectedModified }),
-  startReview: (sessionId: string, worktreePath: string, base: string, agent: string, context: ReviewContextPayload) =>
-    invoke<void>("start_review", { sessionId, worktreePath, base, agent, context }),
+  startReview: (
+    sessionId: string,
+    worktreePath: string,
+    base: string,
+    agent: string,
+    context: ReviewContextPayload,
+    choice: { model: string | null; effort: string | null } = { model: null, effort: null },
+  ) => invoke<void>("start_review", { sessionId, worktreePath, base, agent, context, ...choice }),
   watchWorkspace: (worktreePath: string) => invoke<string>("watch_workspace", { worktreePath }),
   unwatchWorkspace: (worktreePath: string) => invoke<void>("unwatch_workspace", { worktreePath }),
 

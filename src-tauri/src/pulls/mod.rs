@@ -545,6 +545,34 @@ pub fn review_prompt(base: &str, context: &ReviewContext) -> AppResult<String> {
     Ok(out)
 }
 
+/// Reasoning effort levels Claude Code's `--effort` flag accepts.
+pub const CLAUDE_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The `--model` and `--effort` arguments for an action's Claude session. An empty or absent value
+/// leaves that choice to Claude Code. A model must look like a model id, so it can never be read as
+/// another flag, and an effort must be one of the levels Claude Code accepts.
+pub fn agent_args(model: Option<&str>, effort: Option<&str>) -> AppResult<Vec<String>> {
+    let mut args = Vec::new();
+    let model = model.map(str::trim).unwrap_or("");
+    if !model.is_empty() {
+        let valid = model.len() <= 128
+            && !model.starts_with('-')
+            && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '[' | ']' | '@'));
+        if !valid {
+            crate::error::bail!("'{model}' is not a valid model name");
+        }
+        args.extend(["--model".into(), model.into()]);
+    }
+    let effort = effort.map(str::trim).unwrap_or("");
+    if !effort.is_empty() {
+        if !CLAUDE_EFFORT_LEVELS.contains(&effort) {
+            crate::error::bail!("'{effort}' is not a reasoning effort Claude Code accepts");
+        }
+        args.extend(["--effort".into(), effort.into()]);
+    }
+    Ok(args)
+}
+
 /// The first message an agent receives when it opens in a workspace. Only the base branch is
 /// interpolated, and it is validated first.
 pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>, remote: Option<&str>) -> AppResult<String> {
@@ -790,6 +818,19 @@ mod tests {
             PullRequestDraft { title: "aatrox".into(), body: "- Add a\n- Add b".into() }
         );
         assert_eq!(draft_from_subjects("aatrox", &[]), PullRequestDraft { title: "aatrox".into(), body: String::new() });
+    }
+
+    #[test]
+    fn an_action_model_and_effort_become_flags_and_odd_values_are_refused() {
+        assert!(agent_args(None, None).unwrap().is_empty());
+        assert!(agent_args(Some("  "), Some("")).unwrap().is_empty());
+        assert_eq!(agent_args(Some(" claude-sonnet-5-5 "), None).unwrap(), vec!["--model", "claude-sonnet-5-5"]);
+        assert_eq!(agent_args(Some("opus[1m]"), Some("high")).unwrap(), vec!["--model", "opus[1m]", "--effort", "high"]);
+        assert_eq!(agent_args(None, Some("low")).unwrap(), vec!["--effort", "low"]);
+        assert!(agent_args(Some("--dangerously-skip-permissions"), None).is_err());
+        assert!(agent_args(Some("opus; rm -rf"), None).is_err());
+        assert!(agent_args(None, Some("ultra")).is_err());
+        assert!(agent_args(None, Some("--yolo")).is_err());
     }
 
     #[test]
