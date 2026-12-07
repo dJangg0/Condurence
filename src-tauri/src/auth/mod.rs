@@ -62,7 +62,7 @@ pub async fn provider_status(provider: AgentProvider, binary: Option<&Path>) -> 
     let args: &[&str] = match provider {
         AgentProvider::Claude => &["auth", "status", "--json"],
         AgentProvider::Codex => &["login", "status"],
-        AgentProvider::Opencode => &["auth", "list"],
+        AgentProvider::Opencode => &["auth", "list", "--format", "json"],
         AgentProvider::Gemini => &[],
     };
     let text = run_status(binary, args).await;
@@ -149,7 +149,7 @@ pub fn fields_of(provider: AgentProvider, text: &str) -> Vec<AuthField> {
             _ => vec![],
         },
         AgentProvider::Opencode => match parse_opencode(text) {
-            Some((true, Some(count))) => vec![field("Credentials", count)],
+            Some((true, Some(count))) => vec![field("Connected", count)],
             _ => vec![],
         },
         AgentProvider::Gemini => vec![],
@@ -211,8 +211,17 @@ pub fn parse_codex(text: &str) -> Option<(bool, Option<String>)> {
     None
 }
 
-/// `opencode auth list` prints a count such as "2 credentials". Zero credentials means signed out.
+/// `opencode auth list --format json` lists integrations with their saved connections. Older CLIs
+/// print a count such as "2 credentials" instead, and are still understood. No connections means
+/// signed out. Only names and counts are read, never credential ids.
 pub fn parse_opencode(text: &str) -> Option<(bool, Option<String>)> {
+    if let Some(connected) = opencode_integrations(text) {
+        return Some(match connected.len() {
+            0 => (false, None),
+            1 => (true, Some(connected[0].clone())),
+            n => (true, Some(format!("{n} providers"))),
+        });
+    }
     let clean = strip_ansi(text);
     let words: Vec<&str> = clean.split_whitespace().collect();
     let count = words.windows(2).find_map(|pair| {
@@ -225,6 +234,24 @@ pub fn parse_opencode(text: &str) -> Option<(bool, Option<String>)> {
         let noun = if count == 1 { "provider" } else { "providers" };
         Some((true, Some(format!("{count} {noun}"))))
     }
+}
+
+/// Names of the integrations that have at least one connection, from the JSON array.
+fn opencode_integrations(text: &str) -> Option<Vec<String>> {
+    let start = text.find('[')?;
+    let end = text.rfind(']')?;
+    let value: serde_json::Value = serde_json::from_str(text.get(start..=end)?).ok()?;
+    let items = value.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter(|item| item.get("connections").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()))
+            .map(|item| {
+                let name = |key: &str| item.get(key).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+                name("name").or(name("id")).unwrap_or("provider").to_string()
+            })
+            .collect(),
+    )
 }
 
 /// Removes ANSI escape sequences (colors, cursor moves) from CLI output.
@@ -284,6 +311,15 @@ mod tests {
     }
 
     #[test]
+    fn opencode_json_connections() {
+        let one = r#"[{"id":"opencode","name":"OpenCode","connections":[{"type":"credential","id":"cred_1","label":"Free","method":"oauth"}]}]"#;
+        assert_eq!(parse_opencode(one), Some((true, Some("OpenCode".into()))));
+        let two = r#"[{"id":"a","name":"A","connections":[{}]},{"id":"b","connections":[{}]},{"id":"c","connections":[]}]"#;
+        assert_eq!(parse_opencode(two), Some((true, Some("2 providers".into()))));
+        assert_eq!(parse_opencode("[]"), Some((false, None)));
+    }
+
+    #[test]
     fn claude_fields_match_the_settings_table() {
         let json = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"me@example.com","orgName":"Me's Organization","subscriptionType":"pro"}"#;
         let rows: Vec<(String, String)> = fields_of(AgentProvider::Claude, json).into_iter().map(|f| (f.label, f.value)).collect();
@@ -305,7 +341,7 @@ mod tests {
         let key = fields_of(AgentProvider::Codex, "Logged in using an API key - sk-***");
         assert_eq!(key, vec![field("Login method", "API key")]);
         assert!(fields_of(AgentProvider::Codex, "Not logged in").is_empty());
-        assert_eq!(fields_of(AgentProvider::Opencode, "└  2 credentials"), vec![field("Credentials", "2 providers")]);
+        assert_eq!(fields_of(AgentProvider::Opencode, "└  2 credentials"), vec![field("Connected", "2 providers")]);
     }
 
     #[test]
