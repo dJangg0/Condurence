@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import type { AgentProvider } from "../types/orchestration";
 import { DEFAULT_SOUNDS, SOUND_EVENTS, SOUND_PRESETS, type SoundChoices, type SoundPreset } from "./sounds";
 
 export type ThemeChoice = "system" | "light" | "dark";
@@ -7,52 +8,84 @@ export type Preferences = {
   theme: ThemeChoice;
   displayName: string;
   sounds: SoundChoices;
-  /** The Claude model and reasoning effort each action runs with. */
+  /** The agent, model and reasoning effort each action runs with, in every repository. */
   actions: ActionAgents;
 };
 
-/** The actions whose Claude session can be given a model and effort. */
+/**
+ * The actions that open an agent in a workspace. Each runs with one global agent, model and effort,
+ * set in Settings → Actions and used in every repository, whichever agent a canvas node uses.
+ */
 export const ACTIONS = [
   {
     id: "createPr",
     label: "Create PR & resolve conflicts",
-    description: "Commits, pushes and opens the PR, and resolves merge conflicts with the base branch, with one model.",
+    description: "Commits, pushes and opens the PR, and resolves merge conflicts with the base branch.",
   },
-  { id: "review", label: "Review", description: "Reviews the branch against its base. A Codex review keeps Codex's defaults." },
+  { id: "review", label: "Review", description: "Reviews the branch against its base." },
 ] as const;
 
 export type ActionId = (typeof ACTIONS)[number]["id"];
 
-/** Reasoning effort levels Claude Code accepts. Mirrors `CLAUDE_EFFORT_LEVELS` in `src-tauri/src/pulls/mod.rs`. */
-export const ACTION_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+/** The agents an action can run with, in the order Settings lists them. */
+export const ACTION_PROVIDERS: readonly AgentProvider[] = ["claude", "codex", "gemini", "opencode"];
 
-/** A model and effort for one action. An empty value leaves that choice to Claude Code. */
-export type ActionAgent = { model: string; effort: string };
+/**
+ * Reasoning effort levels each agent's CLI accepts for an action. Mirrors `action_effort_levels` in
+ * `src-tauri/src/pulls/mod.rs`. OpenCode takes the level as a model variant, so it needs a model.
+ */
+export const ACTION_EFFORTS: Record<AgentProvider, readonly string[]> = {
+  claude: ["low", "medium", "high", "xhigh", "max"],
+  codex: ["minimal", "low", "medium", "high", "xhigh"],
+  gemini: ["low", "medium", "high", "xhigh", "max"],
+  opencode: ["low", "medium", "high", "max"],
+};
+
+/** Each agent's name in Settings and in the action labels. */
+export const ACTION_PROVIDER_LABELS: Record<AgentProvider, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  gemini: "Gemini",
+  opencode: "OpenCode",
+};
+
+/** One line naming an action's agent, model and effort, such as `Codex · gpt-6 · high effort`. */
+export function describeActionAgent({ agent, model, effort }: ActionAgent): string {
+  return [ACTION_PROVIDER_LABELS[agent], model || "default model", effort ? `${effort} effort` : "default effort"].join(" · ");
+}
+
+/** The agent, model and effort for one action. An empty model or effort leaves that choice to the CLI. */
+export type ActionAgent = { agent: AgentProvider; model: string; effort: string };
 export type ActionAgents = Record<ActionId, ActionAgent>;
 
-const NO_CHOICE: ActionAgent = { model: "", effort: "" };
+const NO_CHOICE: ActionAgent = { agent: "claude", model: "", effort: "" };
 export const DEFAULT_ACTIONS: ActionAgents = { createPr: NO_CHOICE, review: NO_CHOICE };
 
-/** Each action's stored model and effort. Anything unreadable falls back to Claude Code's default. */
+/**
+ * Each action's stored agent, model and effort. A choice saved before the agent could be picked was
+ * Claude's, so a missing agent is Claude. Anything unreadable falls back to the CLI's default.
+ */
 function parseActions(value: unknown): ActionAgents {
   const stored = typeof value === "object" && value !== null ? (value as Partial<Record<string, unknown>>) : {};
   const actions = { ...DEFAULT_ACTIONS };
   for (const { id } of ACTIONS) {
     const entry = stored[id];
     if (typeof entry !== "object" || entry === null) continue;
-    const { model, effort } = entry as Partial<Record<string, unknown>>;
+    const { agent, model, effort } = entry as Partial<Record<string, unknown>>;
+    const provider = (ACTION_PROVIDERS as readonly unknown[]).includes(agent) ? (agent as AgentProvider) : "claude";
     actions[id] = {
+      agent: provider,
       model: typeof model === "string" ? model.trim() : "",
-      effort: (ACTION_EFFORT_LEVELS as readonly unknown[]).includes(effort) ? (effort as string) : "",
+      effort: ACTION_EFFORTS[provider].includes(effort as string) ? (effort as string) : "",
     };
   }
   return actions;
 }
 
-/** The model and effort an action runs with right now, as the backend takes them (null for the default). */
-export function actionAgent(id: ActionId): { model: string | null; effort: string | null } {
-  const { model, effort } = readPreferences().actions[id];
-  return { model: model || null, effort: effort || null };
+/** The agent, model and effort an action runs with right now, as the backend takes them (null for the default). */
+export function actionAgent(id: ActionId): { agent: AgentProvider; model: string | null; effort: string | null } {
+  const { agent, model, effort } = readPreferences().actions[id];
+  return { agent, model: model || null, effort: effort || null };
 }
 
 export const STORAGE_KEY = "condurence.preferences";
