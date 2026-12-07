@@ -90,9 +90,11 @@ pub async fn save_graph(repo_path: String, graph: OrchestrationGraph) -> AppResu
 
 // ---------------------------------------------------------------- worktrees
 
+/// The repository's workspaces. The helper workspaces a run makes for its agents belong to the
+/// workspace the run was started from, so they are left out.
 #[tauri::command]
 pub async fn list_worktrees(repo_path: String) -> AppResult<Vec<WorktreeInfo>> {
-    worktree::list_worktrees(Path::new(&repo_path)).await
+    workspaces::visible_worktrees(Path::new(&repo_path)).await
 }
 
 #[tauri::command]
@@ -349,6 +351,7 @@ pub fn start_agent_task(
     task: String,
     base: String,
     preferences: Option<String>,
+    remote: Option<String>,
 ) -> AppResult<()> {
     let claude = resolver::resolve_provider("claude")
         .ok_or_else(|| AppError::msg("'claude' was not found on your PATH"))?;
@@ -356,7 +359,7 @@ pub fn start_agent_task(
     if !cwd.is_dir() {
         crate::error::bail!("'{worktree_path}' is not a directory");
     }
-    let prompt = pulls::task_prompt(&task, &base, preferences.as_deref())?;
+    let prompt = pulls::task_prompt(&task, &base, preferences.as_deref(), remote.as_deref())?;
     runtime.db.record_pty_session(&session_id, None, None, &cwd, "claude", now_ms())?;
     runtime.pty.spawn(SpawnSpec {
         session_id,
@@ -615,14 +618,18 @@ pub fn list_runs(runtime: Runtime<'_>, repo_path: String, limit: Option<i64>) ->
     runtime.db.list_runs(&repo_path, limit.unwrap_or(20))
 }
 
-/// The worktrees a run's agents worked in, with their branches. The repository root is included
-/// and flagged `isMain`, so the caller can leave it out of PR actions.
+/// The workspaces a run changed, with their branches. The helper workspaces its isolated agents
+/// worked in are left out: their work lands in the workspace the run started from, which is the one
+/// to review and open a PR from. The repository root is included and flagged `isMain`, so the caller
+/// can leave it out of PR actions.
 #[tauri::command]
 pub async fn run_worktrees(runtime: Runtime<'_>, run_id: String) -> AppResult<Vec<WorktreeInfo>> {
     let Some(inputs) = runtime.db.run_usage_inputs(&run_id)? else {
         return Ok(Vec::new());
     };
-    let all = worktree::list_worktrees(Path::new(&inputs.repo_path)).await?;
+    let root = crate::git::repo_root(Path::new(&inputs.repo_path)).await?;
+    let all = worktree::list_worktrees(&root).await?;
+    let all = all.into_iter().filter(|info| !workspaces::is_run_worktree(&root, Path::new(&info.path))).collect();
     Ok(select_run_worktrees(all, &inputs.cwds))
 }
 

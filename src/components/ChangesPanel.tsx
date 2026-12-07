@@ -6,8 +6,7 @@ import { RefreshIcon } from "./icons";
 import { TerminalPane } from "./TerminalPane";
 import { ipc, newSessionId } from "../lib/ipc";
 import { watchWorkspaceDirty } from "../lib/workspaceWatch";
-import { openPullRequest } from "../lib/pullActions";
-import { prefilledDescription, pullRequestTitleError, type PullRequestFieldValues } from "../lib/pullRequest";
+import { pullRequestTitleError, type PullRequestFieldValues } from "../lib/pullRequest";
 import { changedPaths, commitMessageFor, defaultBranchName, prControl, validBranchName, type PrItemId } from "../lib/changes";
 import { PullRequestFields } from "./PullRequestFields";
 import { DEFAULT_REPO_SETTINGS, baseBranchOf } from "../lib/repoSettings";
@@ -70,8 +69,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   const [confirming, setConfirming] = useState(false);
   // The branch that work on the base branch moves to, editable in the confirmation.
   const [newBranch, setNewBranch] = useState("");
-  // The Create PR form: whether the pending edits are committed first, and the title, description and context.
-  const [commitFirst, setCommitFirst] = useState(false);
+  // The form that moves work on the base branch onto a new branch for its PR: title, description and context.
   const [prFields, setPrFields] = useState<PullRequestFieldValues>({ title: "", description: "", context: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -85,6 +83,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   const [reviewOpen, setReviewOpen] = useState(false);
   // The review terminal of the selected workspace, held by the canvas so closing this panel keeps it.
   const review = reviews[selectedPath] ?? null;
+  const creatingPr = review?.label.startsWith("Create PR") ?? false;
   const reviewHidden = review?.hidden ?? false;
   const setReview = (slot: Omit<ReviewSlot, "hidden"> | null) =>
     setReviews((current) => {
@@ -249,35 +248,6 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     setTab("changes");
   };
 
-  /** `startOn` moves work on the base branch onto that new branch first. */
-  const createPr = async (commit: boolean, startOn: string | null = null) => {
-    if (!branch) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const created = await openPullRequest({
-        worktreePath: selectedPath,
-        branch,
-        base,
-        remote: settings.remote,
-        commitMessage: commit ? commitMessageFor(run.goal) : null,
-        newBranch: startOn,
-        title: prFields.title,
-        description: prFields.description,
-        context: prFields.context,
-      });
-      setPr(created);
-      setConfirming(false);
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      setBusy(false);
-      reload();
-      // The workspace may have changed branch, even when a later step failed.
-      setWorktreesVersion((current) => current + 1);
-    }
-  };
-
   const copy = async (text: string, what: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -334,14 +304,14 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     if (!confirming || !branch) return;
     // On the base branch the PR comes from a new branch, so the base has no commits of its own to draft from.
     if (branch === base) {
-      setPrFields({ title: commitMessageFor(run.goal), description: prefilledDescription(settings.prPreferences, ""), context: "" });
+      setPrFields({ title: commitMessageFor(run.goal), description: "", context: "" });
       return;
     }
     let cancelled = false;
     ipc
       .getPullRequestDraft(selectedPath, branch, base, settings.remote)
       .then((draft) => {
-        if (!cancelled) setPrFields({ title: draft.title, description: prefilledDescription(settings.prPreferences, draft.body), context: "" });
+        if (!cancelled) setPrFields({ title: draft.title, description: draft.body, context: "" });
       })
       .catch((reason: unknown) => {
         if (!cancelled) setError(String(reason));
@@ -349,19 +319,50 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     return () => {
       cancelled = true;
     };
-  }, [confirming, branch, selectedPath, base, settings.remote, settings.prPreferences, run.goal]);
+  }, [confirming, branch, selectedPath, base, settings.remote, run.goal]);
+
+  /**
+   * Opens Claude in this workspace to create the PR, in the panel's terminal. The repository's PR
+   * preferences are its instructions: it commits pending edits, pushes, and writes the title and
+   * description following them. Refresh reads the PR once it is open.
+   */
+  const createPrWithAgent = async (startOn: string | null = null) => {
+    if (creatingPr) {
+      setError("Claude is already creating this PR. Close its terminal to start over.");
+      return;
+    }
+    setError(null);
+    try {
+      const sessionId = newSessionId();
+      // Work on the base branch moves to a new branch first; the form's title and description are suggestions.
+      const task = startOn
+        ? [
+            `This work is on ${base}. First move it to a new branch with \`git switch -c ${startOn}\`, leaving ${base} unchanged, then continue.`,
+            prFields.title.trim() ? `Suggested PR title: ${prFields.title.trim()}` : "",
+            prFields.description.trim() ? `Suggested PR description:\n${prFields.description.trim()}` : "",
+            prFields.context.trim() ? `Additional context for the description:\n${prFields.context.trim()}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n")
+        : "";
+      const preferences = [task, settings.prPreferences.trim()].filter(Boolean).join("\n\n") || null;
+      await ipc.startAgentTask(sessionId, selectedPath, "create-pr", base, preferences, settings.remote);
+      setConfirming(false);
+      setWorktreesVersion((current) => current + 1);
+      setReview({ sessionId, label: "Create PR · claude" });
+      setReviewHidden(false);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  };
 
   const onPrItem = (id: PrItemId) => {
-    // Every PR starts from its form, so the title and description can be edited before anything is pushed.
-    if (id === "create") {
-      setCommitFirst(false);
-      setConfirming(true);
-    } else if (id === "merge") void mergePr();
+    // Creating a PR from a branch is Claude's job, guided by the repository's PR preferences. Work on
+    // the base branch first needs a branch of its own, which the form asks for.
+    if (id === "create" || id === "commit-and-create") void createPrWithAgent();
+    else if (id === "merge") void mergePr();
     else if (id === "resolve") void resolvePr();
-    else if (id === "commit-and-create") {
-      setCommitFirst(true);
-      setConfirming(true);
-    } else if (id === "branch-and-create") {
+    else if (id === "branch-and-create") {
       setNewBranch(defaultBranchName(run.id));
       setConfirming(true);
     }
@@ -492,7 +493,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
             </span>
           ) : null}
           {control ? (
-            <PrSplitButton control={control} busy={busy} busyLabel={confirming ? "Working…" : "Creating PR…"} onSelect={onPrItem} />
+            <PrSplitButton control={control} busy={busy || (creatingPr && pr == null)} busyLabel={confirming ? "Working…" : "Creating PR…"} onSelect={onPrItem} />
           ) : null}
         </div>
       </div>
@@ -511,61 +512,11 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
           busy={busy}
           fields={prFields}
           onFields={setPrFields}
-          onConfirm={() => void createPr(uncommittedCount > 0, newBranch.trim())}
+          onConfirm={() => void createPrWithAgent(newBranch.trim())}
           onCancel={() => setConfirming(false)}
         />
       ) : null}
 
-      {confirming && branch && !onBaseBranch ? (
-        <div className="space-y-2.5 border-b border-indigo-500/30 bg-indigo-500/5 px-4 py-3">
-          <div className="text-xs text-zinc-200">
-            {commitFirst && uncommittedCount > 0 ? (
-              <>
-                Commit {uncommittedCount} file{uncommittedCount === 1 ? "" : "s"} on <span className="font-mono">{branch}</span>, then open the PR:
-              </>
-            ) : (
-              <>
-                Open the PR for <span className="font-mono">{branch}</span> from its commits:
-              </>
-            )}
-          </div>
-          {commitFirst && uncommittedCount > 0 ? (
-            <>
-              <ul className="max-h-24 space-y-0.5 overflow-y-auto font-mono text-[11px] text-zinc-400">
-                {(uncommitted ?? []).map((item) => (
-                  <li key={item.path} className="truncate">
-                    {item.status} {item.path}
-                  </li>
-                ))}
-              </ul>
-              <div className="truncate text-[11px] text-zinc-500" title={commitMessageFor(run.goal)}>
-                Message: {commitMessageFor(run.goal)}
-              </div>
-            </>
-          ) : null}
-          <PullRequestFields values={prFields} onChange={setPrFields} disabled={busy} />
-          <div className="flex gap-2">
-            <PrButton
-              onClick={() => void createPr(commitFirst && uncommittedCount > 0)}
-              disabled={busy || pullRequestTitleError(prFields.title) !== null}
-            >
-              {busy
-                ? "Working…"
-                : commitFirst && uncommittedCount > 0
-                  ? `Commit ${uncommittedCount} file${uncommittedCount === 1 ? "" : "s"} & open PR`
-                  : "Open PR"}
-            </PrButton>
-            <button
-              type="button"
-              onClick={() => setConfirming(false)}
-              disabled={busy}
-              className="rounded-md px-2.5 py-1 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      ) : null}
 
       {reviewOpen ? (
         <ReviewDrawer

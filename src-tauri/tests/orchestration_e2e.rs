@@ -394,13 +394,37 @@ async fn orchestration_end_to_end() {
     assert_eq!(first["summary"], "Added greeting line to README.md");
     assert!(first["diffStat"].as_str().unwrap().contains("README.md"));
 
-    // The child ran in an isolated worktree, not the user's checkout.
+    // The child ran in a helper worktree inside the run's own folder, not as a workspace of its own.
     // Git reports canonical paths (/private/var on macOS), so compare canonical forms.
     let child_worktree = PathBuf::from(first["worktree"].as_str().unwrap());
     let canonical_repo = outcome.repo.canonicalize().unwrap();
-    assert!(child_worktree.starts_with(canonical_repo.join(".worktrees")));
-    assert!(std::fs::read_to_string(child_worktree.join("README.md")).unwrap().contains("greeting"));
-    assert!(!std::fs::read_to_string(outcome.repo.join("README.md")).unwrap().contains("greeting"));
+    let run_folder = canonical_repo.join(".worktrees").join(".runs").join(&outcome.run_id);
+    assert!(child_worktree.starts_with(&run_folder), "{}", child_worktree.display());
+
+    // Once the run finished, its accepted work landed in the checkout it was started from, and its
+    // helper worktrees and their branches are gone.
+    let readme = outcome.repo.join("README.md");
+    let landed = wait_for(Duration::from_secs(10), {
+        let readme = readme.clone();
+        let run_folder = run_folder.clone();
+        move || std::fs::read_to_string(&readme).unwrap().contains("greeting") && !run_folder.exists()
+    })
+    .await;
+    assert!(landed, "the run's work should land in the user's checkout and its helpers be removed");
+    let visible = condurence_lib::workspaces::visible_worktrees(&outcome.repo).await.unwrap();
+    assert_eq!(visible.len(), 1, "only the user's checkout is listed: {visible:?}");
+    let listed = std::process::Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&outcome.repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).matches("worktree ").count(), 1, "helpers are removed from git");
+    let branches = std::process::Command::new("git")
+        .args(["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+        .current_dir(&outcome.repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&branches.stdout).lines().count(), 1, "helper branches are deleted");
 
     let (second_error, _, second_text) = tool_result(&outcome.log["results"][1]);
     assert!(second_error, "second attempt should be refused");
@@ -1839,4 +1863,118 @@ async fn live_eval_fixes_a_seeded_bug() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("live-report.json"), serde_json::to_string_pretty(&metrics).unwrap()).unwrap();
     assert!(metrics.accepted >= 1, "the fix was never accepted: {metrics:?}");
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The user's case: a run started from a workspace of their own, `caitlyn`. The run's helper
+/// worktrees live inside the run's folder and never appear as workspaces. When the run finishes,
+/// the isolated agent's work is merged into `caitlyn`, the helpers and their branches are gone,
+/// and the repository's own checkout is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_in_a_workspace_lands_its_work_there_and_leaves_no_workspaces_behind() {
+    let _serial = HARNESS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = tmp.path().join("claude");
+    std::fs::write(&provider, FAKE_PROVIDER).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let harness = build_harness(db.clone(), &provider);
+
+    let repo = make_repo(tmp.path(), "user-repo");
+    git(&repo, &["worktree", "add", "-q", ".worktrees/caitlyn", "-b", "caitlyn"]);
+    let caitlyn = repo.join(".worktrees/caitlyn").canonicalize().unwrap();
+    let caitlyn_start = git_out(&caitlyn, &["rev-parse", "HEAD"]);
+
+    let run_id = harness
+        .router
+        .start_run(caitlyn.clone(), two_node_graph(1, false), "ceo".into(), "add a greeting".into(), false)
+        .await
+        .expect("run should start in caitlyn");
+
+    // The root works in caitlyn, so its log is written there.
+    let log = read_root_log(&caitlyn, "root orchestrator (caitlyn)").await;
+    let (failed, first, text) = tool_result(&log["results"][0]);
+    assert!(!failed, "delegation failed: {text}");
+    assert_eq!(first["status"], "completed");
+    assert_eq!(first["merge"]["state"], "merged", "{text}");
+    let child = PathBuf::from(first["worktree"].as_str().unwrap());
+    let run_folder = repo.canonicalize().unwrap().join(".worktrees/.runs").join(&run_id);
+    assert!(child.starts_with(&run_folder), "the child works inside the run's folder: {}", child.display());
+
+    let readme = caitlyn.join("README.md");
+    let landed = wait_for(Duration::from_secs(15), {
+        let readme = readme.clone();
+        let run_folder = run_folder.clone();
+        move || std::fs::read_to_string(&readme).unwrap().contains("greeting") && !run_folder.exists()
+    })
+    .await;
+    assert!(landed, "the work should land in caitlyn and the run's folder be removed");
+
+    // caitlyn moved forward by a merge of the run's work. The user's own checkout did not change.
+    let subject = git_out(&caitlyn, &["log", "-1", "--format=%s"]);
+    assert!(subject.starts_with("Merge the run's work"), "{subject}");
+    assert_eq!(git_out(&caitlyn, &["merge-base", "--is-ancestor", &caitlyn_start, "HEAD"]), "");
+    assert!(!std::fs::read_to_string(repo.join("README.md")).unwrap().contains("greeting"));
+
+    // Only the user's workspaces remain: in the sidebar, in git, and as branches.
+    let visible: Vec<String> = condurence_lib::workspaces::visible_worktrees(&repo)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|info| info.branch.unwrap_or_default())
+        .collect();
+    assert_eq!(visible, vec!["main".to_string(), "caitlyn".to_string()]);
+    assert_eq!(git_out(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 2);
+    let mut branches: Vec<String> = git_out(&repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    branches.sort();
+    assert_eq!(branches, vec!["caitlyn".to_string(), "main".to_string()]);
+
+    eprintln!("--- caitlyn: git log --oneline --graph ---\n{}", git_out(&caitlyn, &["log", "--oneline", "--graph", "-5"]));
+    eprintln!("--- caitlyn README.md ---\n{}", std::fs::read_to_string(&readme).unwrap());
+    eprintln!("--- git worktree list ---\n{}", git_out(&repo, &["worktree", "list"]));
+    eprintln!("--- branches ---\n{}", git_out(&repo, &["branch", "--list"]));
+    eprintln!("--- sidebar (visible_worktrees) ---\n{visible:?}");
+
+    // The journal says where the work went.
+    let landing = harness
+        .db
+        .all_events(&run_id)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == "landing")
+        .expect("a landing event is journaled");
+    assert_eq!(landing.payload["state"], "landed", "{:?}", landing.payload);
+    harness.pty.terminate_all();
+}
+
+/// A stopped run removes its helper worktrees, but keeps the integration branch, so a resume can
+/// still carry the accepted work forward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_run_removes_its_helpers_and_keeps_its_work_for_a_resume() {
+    use condurence_lib::workspaces::{create_run_worktree, remove_run_worktrees, visible_worktrees};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = make_repo(tmp.path(), "stopped");
+    let locks = RepoLocks::default();
+    let integration = create_run_worktree(&locks, &repo, "run-1", 1, None).await.unwrap();
+    let child = create_run_worktree(&locks, &repo, "run-1", 2, None).await.unwrap();
+    assert_eq!(visible_worktrees(&repo).await.unwrap().len(), 1, "helpers are never listed as workspaces");
+
+    let keep = integration.branch.clone().unwrap();
+    remove_run_worktrees(&locks, &repo, "run-1", Some(&keep)).await.unwrap();
+    assert!(!repo.join(".worktrees/.runs/run-1").exists());
+    assert_eq!(git_out(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    let branches = git_out(&repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"]);
+    assert!(branches.lines().any(|branch| branch == keep), "the integration branch is kept: {branches}");
+    assert!(!branches.lines().any(|branch| Some(branch) == child.branch.as_deref()), "the child's branch is gone");
 }

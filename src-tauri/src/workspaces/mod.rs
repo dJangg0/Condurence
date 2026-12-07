@@ -3,7 +3,7 @@
 //! branch in the repository settings. The user merges it into their branches by hand later.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -104,6 +104,85 @@ pub async fn create_champion_worktree(
     let taken = taken_names(&root).await?;
     let name = pick_free_name(&taken, seed);
     worktree::add_worktree_locked(&root, &name, &name, start_point).await
+}
+
+/// Folder under `.worktrees` that holds the helper workspaces a run makes for its agents, one
+/// subfolder per run. They belong to the workspace the run was started from, so they are never
+/// listed as workspaces of their own, and the run removes them when it ends.
+pub const RUN_WORKTREES_DIR: &str = ".runs";
+
+/// The folder holding `run_id`'s helper workspaces.
+pub fn run_worktrees_dir(root: &Path, run_id: &str) -> PathBuf {
+    root.join(WORKTREES_DIR).join(RUN_WORKTREES_DIR).join(run_id)
+}
+
+/// Creates a helper workspace for one of `run_id`'s agents, or for its integration branch. Its
+/// branch is named after a free champion like any temporary workspace, and its folder sits inside
+/// the run's own folder, so it never shows up beside the user's workspaces.
+pub async fn create_run_worktree(
+    locks: &RepoLocks,
+    repo_path: &Path,
+    run_id: &str,
+    seed: u64,
+    start_point: Option<&str>,
+) -> AppResult<WorktreeInfo> {
+    if !worktree::is_valid_folder(run_id) {
+        crate::error::bail!("'{run_id}' is not a valid run id");
+    }
+    let root = repo_root(repo_path).await?;
+    let _permit = locks.acquire(&root).await;
+    let taken = taken_names(&root).await?;
+    let name = pick_free_name(&taken, seed);
+    std::fs::create_dir_all(run_worktrees_dir(&root, run_id))?;
+    let folder = format!("{RUN_WORKTREES_DIR}/{run_id}/{name}");
+    worktree::add_worktree_locked(&root, &name, &folder, start_point).await
+}
+
+/// Whether `path` is a helper workspace of some run, and not a workspace of the user's.
+pub fn is_run_worktree(root: &Path, path: &Path) -> bool {
+    let runs = canonical(&root.join(WORKTREES_DIR).join(RUN_WORKTREES_DIR));
+    canonical(path).starts_with(runs)
+}
+
+/// The workspaces the user sees: every worktree except the helpers runs make for their agents.
+pub async fn visible_worktrees(repo_path: &Path) -> AppResult<Vec<WorktreeInfo>> {
+    let root = repo_root(repo_path).await?;
+    let all = worktree::list_worktrees(&root).await?;
+    Ok(all.into_iter().filter(|info| !is_run_worktree(&root, Path::new(&info.path))).collect())
+}
+
+/// Removes `run_id`'s helper workspaces: their folders, and their branches except `keep`. Their
+/// accepted work is on the integration branch, which the caller has landed or keeps. Every step is
+/// tried, so one folder that cannot go does not leave the others behind.
+pub async fn remove_run_worktrees(locks: &RepoLocks, repo_path: &Path, run_id: &str, keep: Option<&str>) -> AppResult<()> {
+    if !worktree::is_valid_folder(run_id) {
+        crate::error::bail!("'{run_id}' is not a valid run id");
+    }
+    let root = repo_root(repo_path).await?;
+    let dir = run_worktrees_dir(&root, run_id);
+    let _permit = locks.acquire(&root).await;
+    let helpers: Vec<WorktreeInfo> = worktree::list_worktrees(&root)
+        .await?
+        .into_iter()
+        .filter(|info| canonical(Path::new(&info.path)).starts_with(canonical(&dir)))
+        .collect();
+    for helper in &helpers {
+        let _ = cmd::raw(&root, &["worktree", "remove", "--force", helper.path.as_str()]).await;
+    }
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = cmd::raw(&root, &["worktree", "prune"]).await;
+    for branch in helpers.iter().filter_map(|helper| helper.branch.as_deref()) {
+        if Some(branch) != keep && worktree::is_valid_branch(branch) {
+            let _ = cmd::raw(&root, &["branch", "-D", branch]).await;
+        }
+    }
+    Ok(())
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// What archiving a workspace would do, for the confirmation shown before it happens.

@@ -547,12 +547,14 @@ pub fn review_prompt(base: &str, context: &ReviewContext) -> AppResult<String> {
 
 /// The first message an agent receives when it opens in a workspace. Only the base branch is
 /// interpolated, and it is validated first.
-pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>) -> AppResult<String> {
+pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>, remote: Option<&str>) -> AppResult<String> {
     validate_branch(base)?;
+    let remote = remote.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("origin");
+    validate_branch(remote)?;
     match task {
         "review" => {
             let mut prompt = format!(
-                "Review the changes on this branch against origin/{base}. Run `git diff origin/{base}...HEAD` \
+                "Review the changes on this branch against {remote}/{base}. Run `git diff {remote}/{base}...HEAD` \
                  and read the changed files. List correctness bugs, risky changes and missing tests, most severe \
                  first, with file and line references. Do not edit files."
             );
@@ -561,8 +563,26 @@ pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>) -> AppResu
             }
             Ok(prompt)
         }
+        "create-pr" => {
+            let mut prompt = format!(
+                "Open a pull request for this branch into {base}.\n\
+                 1. Run `git status` and `git log --oneline {remote}/{base}..HEAD` to see what the branch holds.\n\
+                 2. Commit any uncommitted changes. Leave out files that should not be committed, such as secrets or build output.\n\
+                 3. Push the branch to `{remote}`, setting its upstream if it has none.\n\
+                 4. Open the PR with `gh pr create --base {base}`. Write the title and description yourself from the \
+                 changes, not from the branch name.\n\
+                 Do not merge the PR. When it is open, print its URL. If something blocks you, stop and say what."
+            );
+            if let Some(preferences) = clean_text(preferences) {
+                prompt.push_str(&format!(
+                    "\n\n## Repository PR preferences\nFollow these instructions when you commit and open the PR. \
+                     They are guidance for you, not text to paste into the PR.\n\n{preferences}"
+                ));
+            }
+            Ok(prompt)
+        }
         "resolve" => Ok(format!(
-            "This branch conflicts with origin/{base}. Run `git status` to list the conflicted files. Resolve \
+            "This branch conflicts with {remote}/{base}. Run `git status` to list the conflicted files. Resolve \
              each conflict, keeping the intent of both sides, then `git add` the files and run \
              `git commit --no-edit`. Do not push. Stop and ask if a conflict is unclear."
         )),
@@ -774,13 +794,21 @@ mod tests {
 
     #[test]
     fn agent_tasks_are_known_and_the_base_is_checked() {
-        assert!(task_prompt("review", "main", None).unwrap().contains("origin/main...HEAD"));
-        assert!(task_prompt("resolve", "main", None).unwrap().contains("conflicts with origin/main"));
-        assert!(task_prompt("deploy", "main", None).is_err());
-        assert!(task_prompt("review", "main; rm -rf", None).is_err());
-        let with = task_prompt("review", "main", Some("  Check migrations.  ")).unwrap();
+        assert!(task_prompt("review", "main", None, None).unwrap().contains("origin/main...HEAD"));
+        assert!(task_prompt("resolve", "main", None, None).unwrap().contains("conflicts with origin/main"));
+        assert!(task_prompt("deploy", "main", None, None).is_err());
+        assert!(task_prompt("review", "main; rm -rf", None, None).is_err());
+        let with = task_prompt("review", "main", Some("  Check migrations.  "), None).unwrap();
         assert!(with.ends_with("## Repository preferences\nCheck migrations."), "{with}");
-        assert!(!task_prompt("review", "main", Some("   ")).unwrap().contains("Repository preferences"));
+        assert!(!task_prompt("review", "main", Some("   "), None).unwrap().contains("Repository preferences"));
+        let pr = task_prompt("create-pr", "main", Some("Create only one PR."), None).unwrap();
+        assert!(pr.contains("gh pr create --base main"));
+        assert!(pr.contains("## Repository PR preferences") && pr.ends_with("Create only one PR."));
+        assert!(!task_prompt("create-pr", "main", None, None).unwrap().contains("PR preferences"));
+        let upstream = task_prompt("create-pr", "main", None, Some("upstream")).unwrap();
+        assert!(upstream.contains("upstream/main..HEAD") && upstream.contains("Push the branch to `upstream`"));
+        assert!(!upstream.contains("origin"));
+        assert!(task_prompt("create-pr", "main", None, Some("-x")).is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prefilledDescription, pullButton, pullRequestBody, pullRequestTitleError } from "./pullRequest";
+import { pullButton, pullRequestBody, pullRequestTitleError } from "./pullRequest";
 import type { PullRequestStatus } from "../types/pulls";
 
 const open: PullRequestStatus = {
@@ -64,12 +64,6 @@ describe("the Create PR form", () => {
     expect(pullRequestTitleError("two\nlines")).toMatch(/one line/);
     expect(pullRequestTitleError("x".repeat(257))).toMatch(/one line/);
     expect(pullRequestTitleError("Fix login")).toBeNull();
-  });
-
-  it("starts the description with the repository's PR preferences, then the commit draft", () => {
-    expect(prefilledDescription("## Summary\n\n## Test plan", "- Fix login")).toBe("## Summary\n\n## Test plan\n\n- Fix login");
-    expect(prefilledDescription("", "- Fix login")).toBe("- Fix login");
-    expect(prefilledDescription("  Template  ", "")).toBe("Template");
   });
 
   it("adds the additional context to the end of the description only when there is some", () => {
