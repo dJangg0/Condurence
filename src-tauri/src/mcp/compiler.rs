@@ -744,7 +744,7 @@ pub fn invocation_full(
                     args.extend(["run".into(), full]);
                 }
             }
-            push_model(&mut args, model, "-m");
+            push_model(&mut args, &opencode_model(model, effort), "-m");
             if mode == Mode::Headless {
                 // --auto: a headless child has no operator to answer permission prompts.
                 args.push("--auto".into());
@@ -900,6 +900,25 @@ fn push_agy_effort(args: &mut Vec<String>, effort: &str) {
         }
         _ => {}
     }
+}
+
+/// OpenCode has no effort flag: reasoning effort is a model variant, written `provider/model#variant`.
+/// A variant only applies to a chosen model, so without one the effort is left to OpenCode's default.
+/// A model that already names its own variant keeps it.
+/// A level the model's provider does not offer falls back to the median of the levels it does, because an
+/// unavailable variant stops the run at launch. Providers not listed here pass the level through unchanged.
+fn opencode_model(model: &str, effort: &str) -> String {
+    let (model, effort) = (model.trim(), effort.trim());
+    if model.is_empty() || effort.is_empty() || model.contains('#') {
+        return model.to_string();
+    }
+    let offered: &[&str] = match model.split('/').next().unwrap_or("") {
+        "openai" => &["low", "medium", "high"],
+        "anthropic" => &["high", "max"],
+        _ => &[],
+    };
+    let effort = if offered.is_empty() || offered.contains(&effort) { effort } else { offered[(offered.len() - 1) / 2] };
+    format!("{model}#{effort}")
 }
 
 /// Providers without a dedicated system-prompt flag receive instructions inline.
@@ -1238,6 +1257,25 @@ mod tests {
         assert!(high.args.windows(2).any(|pair| pair == ["--effort", "high"]), "{:?}", high.args);
         let ultra = invocation(AgentProvider::Gemini, Mode::Headless, "", "ultra", "SYS", "do it", &bridge, dir.path()).unwrap();
         assert!(!ultra.args.contains(&"--effort".to_string()), "unsupported levels fall back to the CLI default: {:?}", ultra.args);
+    }
+
+    #[test]
+    fn opencode_effort_is_the_model_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/bin/condurence");
+        let bridge = BridgeAddress { exe: &exe, port: 4000, run_id: "run1", instance_id: "dev.1", token: "t" };
+        let model_arg = |model: &str, effort: &str| {
+            let inv = invocation(AgentProvider::Opencode, Mode::Headless, model, effort, "SYS", "do it", &bridge, dir.path()).unwrap();
+            inv.args.iter().position(|a| a == "-m").map(|at| inv.args[at + 1].clone())
+        };
+        assert_eq!(model_arg("openai/gpt-5.5", "high").as_deref(), Some("openai/gpt-5.5#high"));
+        assert_eq!(model_arg("openai/gpt-5.5", "").as_deref(), Some("openai/gpt-5.5"));
+        assert_eq!(model_arg("openai/gpt-5.5#low", "high").as_deref(), Some("openai/gpt-5.5#low"), "an explicit variant wins");
+        assert_eq!(model_arg("", "high"), None, "a variant needs a model");
+        assert_eq!(model_arg("openai/gpt-5.5", "ultra").as_deref(), Some("openai/gpt-5.5#medium"), "an unoffered level falls back to the median");
+        assert_eq!(model_arg("anthropic/sonnet", "low").as_deref(), Some("anthropic/sonnet#high"));
+        assert_eq!(model_arg("anthropic/sonnet", "max").as_deref(), Some("anthropic/sonnet#max"));
+        assert_eq!(model_arg("other/x", "ultra").as_deref(), Some("other/x#ultra"), "unknown providers pass through");
     }
 
     #[cfg(unix)]

@@ -38,6 +38,16 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   );
 }
 
+/** How each provider's CLI takes the reasoning effort. */
+const EFFORT_HINTS: Record<AgentProvider, string> = {
+  claude: "Passed as --effort. Lower is faster and cheaper. Default uses Claude Code's own setting.",
+  codex: "Passed as model_reasoning_effort. Lower is faster and cheaper. Default uses Codex's own setting.",
+  gemini:
+    "Passed as --effort. Antigravity CLI supports low|medium|high|xhigh|max; other levels fall back to its default. Default uses the CLI's own setting.",
+  opencode:
+    "Passed as the model's variant (provider/model#level), so choose a model first. OpenAI models offer low|medium|high and Anthropic models high|max. Another level falls back to the median of those, and a model from any other provider must offer the level itself or OpenCode stops with \"Variant unavailable\".",
+};
+
 function listToText(values: string[]): string {
   return values.join(", ");
 }
@@ -218,15 +228,20 @@ export function NodeInspector({
           </select>
         </Field>
         <Field label="Model" hint="Models this provider offers. Custom lets you type another.">
-          <ModelPicker provider={data.provider} value={data.model} onChange={(model) => onChange({ model })} />
+          <ModelPicker
+            provider={data.provider}
+            value={data.model}
+            // An OpenCode effort is a variant of the chosen model, so it goes when the model does.
+            onChange={(model) => onChange(data.provider === "opencode" && !model.trim() ? { model, effort: "" } : { model })}
+          />
         </Field>
       </div>
 
-      <Field label="Reasoning effort" hint="Claude, Codex and Antigravity CLI only (Antigravity CLI supports low|medium|high|xhigh|max; other levels fall back to its default). Lower is faster and cheaper. Default uses the CLI's own setting.">
+      <Field label="Reasoning effort" hint={EFFORT_HINTS[data.provider]}>
         <select
           className={FIELD}
           value={data.effort}
-          disabled={data.provider === "opencode"}
+          disabled={data.provider === "opencode" && !data.model.trim()}
           onChange={(e) => onChange({ effort: e.target.value })}
         >
           <option value="">Default</option>
