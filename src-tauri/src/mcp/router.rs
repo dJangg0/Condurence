@@ -574,6 +574,13 @@ pub struct RunContext {
     /// Failed or blocked attempts in a row on each edge, across every task id. A new task id starts a
     /// fresh task budget, so this is what stops a retry that only renames the work. A pass resets it.
     edge_failures: DashMap<String, u32>,
+    /// The agent setup (provider, model, effort) the last counted failure on each edge and each task
+    /// stream ran with. When the user saves a different setup for the node, those failures say nothing
+    /// about the next attempt, so the route block and the task's stall are cleared.
+    failed_setups: DashMap<String, String>,
+    /// OpenCode models that refused the effort level they were given ("Variant unavailable"). For the rest
+    /// of the run they are launched with the model's default effort.
+    variant_refused: DashMap<String, ()>,
     /// The plan the root wrote. Empty until it plans, and then named tasks must come from it.
     plan: Mutex<Vec<PlannedTask>>,
     /// Delegated instances running right now, and the worktree each one works in.
@@ -627,6 +634,8 @@ impl RunContext {
             instances: DashMap::new(),
             tasks: DashMap::new(),
             edge_failures: DashMap::new(),
+            failed_setups: DashMap::new(),
+            variant_refused: DashMap::new(),
             plan: Mutex::new(Vec::new()),
             active: DashMap::new(),
             integration: tokio::sync::Mutex::new(None),
@@ -649,6 +658,32 @@ impl RunContext {
                 notice.value()
             )
         })
+    }
+
+    /// Clears the failures that ran on an agent setup other than `setup`: the route's count of failures
+    /// in a row, and the task's stall and spent budget. The user changed the node's model or effort since,
+    /// so those failures do not predict the next attempt. An accepted task stays accepted. Returns
+    /// whether anything was cleared.
+    fn clear_failures_of_other_setups(&self, edge: &str, stream_name: &str, setup: &str) -> bool {
+        let mut cleared = false;
+        if self.failed_setups.get(edge).is_some_and(|failed| failed.as_str() != setup) {
+            self.failed_setups.remove(edge);
+            self.edge_failures.remove(edge);
+            cleared = true;
+        }
+        if self.failed_setups.get(stream_name).is_some_and(|failed| failed.as_str() != setup) {
+            self.failed_setups.remove(stream_name);
+            if let Some(mut stream) = self.tasks.get_mut(stream_name) {
+                if stream.phase != TaskPhase::Accepted {
+                    stream.phase = TaskPhase::Open;
+                    stream.attempts = 0;
+                    stream.last_signature = None;
+                    stream.last_failure = None;
+                }
+            }
+            cleared = true;
+        }
+        cleared
     }
 
     /// The running instance that a new agent in `worktree` would collide with, if any. Callers
@@ -852,6 +887,12 @@ struct AttemptInfo<'a> {
     attempt: u32,
     remaining: u32,
     prompt: &'a str,
+    /// The agent setup this attempt ran with, from [`agent_setup`].
+    setup: &'a str,
+    /// The model the agent was launched on, as the node names it.
+    model: &'a str,
+    /// Whether the agent was launched on OpenCode with an effort level, the only case that can be refused as a variant.
+    opencode_effort: bool,
 }
 
 /// How an attempt ended, with what its journal entry and its result to the caller need.
@@ -1093,13 +1134,26 @@ impl Router {
                     target_id
                 ))
             })?;
-        let target = run
+        let mut target = run
             .graph
             .nodes
             .iter()
             .find(|n| n.id == target_id)
             .cloned()
             .ok_or_else(|| AppError::msg(format!("node '{target_id}' does not exist")))?;
+        // The topology is the run's own, fixed when it started, but the agent behind a node is whatever
+        // the user last saved: a model or effort changed mid-run applies to the next attempt.
+        if let Some(saved) = saved_agent_setup(&run.repo_root, target_id) {
+            target.data.provider = saved.provider;
+            target.data.model = saved.model;
+            target.data.effort = saved.effort;
+        }
+        if target.data.provider == crate::graph::AgentProvider::Opencode
+            && run.variant_refused.contains_key(target.data.model.trim())
+        {
+            target.data.effort.clear();
+        }
+        let setup = agent_setup(&target);
 
         check_hop(&parent.chain, &parent.node_id, target_id, relation)?;
         let task_id = task_id_arg(args)?;
@@ -1124,6 +1178,14 @@ impl Router {
         // An isolated agent has its own worktree, so it never collides with anything.
         // A verifying agent installs and builds, so it does not share a worktree with a writer.
         let writes = target.data.access != AccessLevel::ReadOnly;
+        if run.clear_failures_of_other_setups(&edge.id, &stream_name, &setup) {
+            self.log(
+                Some(run.as_ref()),
+                Some(target_id),
+                "task",
+                merged(task_base.clone(), json!({ "state": "reopened", "reason": "the node's agent setup changed", "setup": setup })),
+            );
+        }
         let admission = match run.limit_refusal(target.data.provider) {
             Some(reason) => Err(AppError::msg(reason)),
             None => run.admit(Admission {
@@ -1190,6 +1252,9 @@ impl Router {
             attempt,
             remaining,
             prompt: &prompt,
+            setup: &setup,
+            model: target.data.model.trim(),
+            opencode_effort: target.data.provider == crate::graph::AgentProvider::Opencode && !target.data.effort.trim().is_empty(),
         };
 
         if edge.data.requires_approval {
@@ -1411,18 +1476,35 @@ impl Router {
                 run.limited.insert(format!("{:?}", node.data.provider), notice.clone());
             }
         }
+        // An effort level the model does not offer is a setting, not a failure of the task: the agent never
+        // started. The attempt is given back, and the node is launched on the model's default effort from now on.
+        let refused_level = (limit.is_none() && info.opencode_effort && outcome.status != "completed").then(|| refused_variant(&outcome)).flatten();
+        if let Some(level) = &refused_level {
+            run.variant_refused.insert(info.model.to_string(), ());
+            if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
+                give_back_for_variant(&mut stream, &mut outcome, target_id, info.model, level);
+            }
+        }
+        let given_back = limit.is_some() || refused_level.is_some();
         // Settle the task. A pass closes a named task, and a failure that repeats the last one stalls it.
         let signature = if limit.is_some() { Some(resume::LIMIT_SIGNATURE.to_string()) } else { attempt_signature(&outcome, &gate_results) };
-        if limit.is_none() {
+        if !given_back {
             if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
                 settle_attempt(&mut stream, outcome.status == "completed", signature.as_deref());
                 stream.last_failure = failure_evidence(info.attempt, &outcome);
             }
-            let mut failures = run.edge_failures.entry(edge_of_stream(info.stream_name).to_string()).or_insert(0);
+            let edge = edge_of_stream(info.stream_name);
+            let mut failures = run.edge_failures.entry(edge.to_string()).or_insert(0);
             if outcome.status == "completed" {
                 *failures = 0;
+                drop(failures);
+                run.failed_setups.remove(edge);
+                run.failed_setups.remove(info.stream_name);
             } else {
                 *failures += 1;
+                drop(failures);
+                run.failed_setups.insert(edge.to_string(), info.setup.to_string());
+                run.failed_setups.insert(info.stream_name.to_string(), info.setup.to_string());
             }
         }
         let task_state = run
@@ -2480,6 +2562,46 @@ fn give_back_for_limit(stream: &mut TaskStream, outcome: &mut Outcome, notice: &
     );
 }
 
+/// An effort level the model refused is the node's setting, not the task's failure: the attempt is given
+/// back uncounted, and the caller is told the next attempt runs on the model's default effort.
+fn give_back_for_variant(stream: &mut TaskStream, outcome: &mut Outcome, node: &str, model: &str, level: &str) {
+    stream.attempts = stream.attempts.saturating_sub(1);
+    stream.last_failure = None;
+    outcome.summary = format!(
+        "The agent never started: OpenCode has no '{level}' effort for {model}. This is a setting of the '{node}' node, not a failure of the task, and its attempt was not counted. For the rest of this run '{node}' is launched on {model} with the model's default effort, so delegate this task again once, under the same task_id. Tell the user to clear the node's effort, or pick a level the model offers, and save.\n\n{}",
+        outcome.summary
+    );
+}
+
+/// The effort level named by OpenCode's refusal of a model variant, such as
+/// "Variant unavailable for opencode/deepseek-v4.1-flash-free: xhigh". The agent never started.
+fn refused_variant(outcome: &Outcome) -> Option<String> {
+    const MARK: &str = "variant unavailable for ";
+    let text = format!("{}\n{}", outcome.summary, outcome.headline);
+    text.lines().find_map(|line| {
+        let lower = line.to_lowercase();
+        let at = lower.find(MARK)?;
+        let rest = &line[at + MARK.len()..];
+        let (_, level) = rest.rsplit_once(':')?;
+        let level = level.trim().trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        (!level.is_empty()).then(|| level.to_string())
+    })
+}
+
+/// The agent behind a node as the user saved it in `graph.json`: provider, model and effort. `None` when
+/// the topology was never saved, or the node is not in it.
+fn saved_agent_setup(repo_root: &Path, node_id: &str) -> Option<crate::graph::AgentNodeData> {
+    if !repo_root.join(crate::graph::GRAPH_RELATIVE_PATH).is_file() {
+        return None;
+    }
+    crate::graph::load(repo_root).ok()?.nodes.into_iter().find(|node| node.id == node_id).map(|node| node.data)
+}
+
+/// What decides how a node's agent is launched, as one comparable string.
+fn agent_setup(node: &GraphNode) -> String {
+    format!("{:?} {} {}", node.data.provider, node.data.model.trim(), node.data.effort.trim())
+}
+
 /// The line in a failed attempt's output where the provider says its usage limit was reached, such as
 /// "You've hit your 5-hour limit · resets 7:40am". Such an attempt failed because of the account, not the task.
 fn usage_limit_notice(outcome: &Outcome) -> Option<String> {
@@ -3329,6 +3451,80 @@ mod tests {
         assert_eq!(run.admit_attempt("e2#a", Some("a"), "a", 3, true).unwrap(), 1, "another route is unaffected");
         run.edge_failures.insert("e1".into(), 0);
         assert_eq!(run.admit_attempt("e1#again", Some("again"), "again", 3, true).unwrap(), 1);
+    }
+
+    #[test]
+    fn saving_a_new_model_or_effort_clears_the_route_block_and_the_stall_it_caused() {
+        let run = test_run();
+        let old = "Opencode opencode/deepseek-v4.1-flash-free xhigh";
+        let new = "Opencode opencode/nemotron-3.5-lightning-free ";
+        let mut stalled = TaskStream::new(true);
+        stalled.attempts = 2;
+        stalled.phase = TaskPhase::Stalled;
+        stalled.last_failure = Some("Variant unavailable".into());
+        run.tasks.insert("e1#build".into(), stalled);
+        run.edge_failures.insert("e1".into(), 3);
+        run.failed_setups.insert("e1".into(), old.into());
+        run.failed_setups.insert("e1#build".into(), old.into());
+
+        // The same setup again changes nothing: the block stands.
+        assert!(!run.clear_failures_of_other_setups("e1", "e1#build", old));
+        let refused = run.admit_attempt("e1#other", Some("other"), "other", 3, true).unwrap_err().to_string();
+        assert!(refused.contains("3 failed or blocked attempts in a row"), "{refused}");
+
+        // A saved change of model or effort lifts both.
+        assert!(run.clear_failures_of_other_setups("e1", "e1#build", new));
+        assert_eq!(run.admit_attempt("e1#build", Some("build"), "build", 3, true).unwrap(), 1, "the stalled task runs again with a fresh budget");
+        assert!(run.tasks.get("e1#build").unwrap().last_failure.is_none(), "the old setup's failure is not passed on");
+        assert!(!run.clear_failures_of_other_setups("e1", "e1#build", new), "nothing is left to clear");
+    }
+
+    #[test]
+    fn an_accepted_task_stays_accepted_when_the_setup_changes() {
+        let run = test_run();
+        let mut accepted = TaskStream::new(true);
+        accepted.phase = TaskPhase::Accepted;
+        run.tasks.insert("e1#done".into(), accepted);
+        run.failed_setups.insert("e1#done".into(), "Claude a high".into());
+        run.clear_failures_of_other_setups("e1", "e1#done", "Claude b high");
+        assert_eq!(run.tasks.get("e1#done").unwrap().phase, TaskPhase::Accepted);
+    }
+
+    #[test]
+    fn opencodes_refusal_of_an_effort_level_is_recognised() {
+        let outcome = |summary: &str| Outcome {
+            status: "failed".into(),
+            exit_code: Some(1),
+            summary: summary.into(),
+            headline: String::new(),
+            detail: ReportDetail::default(),
+        };
+        let refused = outcome("Error: Variant unavailable for opencode/deepseek-v4.1-flash-free: xhigh");
+        assert_eq!(refused_variant(&refused).as_deref(), Some("xhigh"));
+        assert_eq!(refused_variant(&outcome("npm run build failed: exit 2")), None);
+
+        let mut stream = TaskStream::new(true);
+        stream.attempts = 1;
+        let mut given = outcome("Variant unavailable for m: xhigh");
+        give_back_for_variant(&mut stream, &mut given, "senior-dev", "opencode/deepseek-v4.1-flash-free", "xhigh");
+        assert_eq!(stream.attempts, 0, "the attempt is not counted");
+        assert!(given.summary.contains("not a failure of the task"), "{}", given.summary);
+    }
+
+    #[test]
+    fn a_node_runs_on_the_model_and_effort_last_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(saved_agent_setup(dir.path(), "senior-dev").is_none(), "nothing saved yet");
+        let mut graph = crate::graph::default_graph();
+        let node = graph.nodes.iter_mut().find(|node| node.id == "senior-dev").unwrap();
+        node.data.provider = crate::graph::AgentProvider::Opencode;
+        node.data.model = "opencode/nemotron-3.5-lightning-free".into();
+        node.data.effort = String::new();
+        crate::graph::save(dir.path(), &graph).unwrap();
+        let saved = saved_agent_setup(dir.path(), "senior-dev").unwrap();
+        assert_eq!(saved.model, "opencode/nemotron-3.5-lightning-free");
+        assert_eq!(saved.effort, "");
+        assert!(saved_agent_setup(dir.path(), "nobody").is_none());
     }
 
     fn test_run() -> Arc<RunContext> {
