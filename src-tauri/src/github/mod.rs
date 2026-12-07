@@ -480,17 +480,17 @@ mod tests {
     #[test]
     fn parses_github_remotes_in_every_common_form() {
         let cases = [
-            "https://github.com/dJangg0/Condurrence.git",
-            "https://github.com/dJangg0/Condurrence",
-            "https://github.com/dJangg0/Condurrence/",
-            "http://GitHub.com/dJangg0/Condurrence.git",
-            "https://user:ghp_secret@github.com/dJangg0/Condurrence.git",
-            "git@github.com:dJangg0/Condurrence.git",
-            "ssh://git@github.com/dJangg0/Condurrence.git",
-            "ssh://git@github.com:22/dJangg0/Condurrence.git",
+            "https://github.com/dJangg0/Condurence.git",
+            "https://github.com/dJangg0/Condurence",
+            "https://github.com/dJangg0/Condurence/",
+            "http://GitHub.com/dJangg0/Condurence.git",
+            "https://user:ghp_secret@github.com/dJangg0/Condurence.git",
+            "git@github.com:dJangg0/Condurence.git",
+            "ssh://git@github.com/dJangg0/Condurence.git",
+            "ssh://git@github.com:22/dJangg0/Condurence.git",
         ];
         for remote in cases {
-            assert_eq!(parse_github_slug(remote).as_deref(), Some("dJangg0/Condurrence"), "{remote}");
+            assert_eq!(parse_github_slug(remote).as_deref(), Some("dJangg0/Condurence"), "{remote}");
         }
     }
 
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn validates_owner_and_repository_names() {
-        assert!(is_valid_slug("dJangg0/Condurrence"));
+        assert!(is_valid_slug("dJangg0/Condurence"));
         assert!(is_valid_slug("some-org/my.repo_v2"));
         assert!(!is_valid_slug("owner"));
         assert!(!is_valid_slug("owner/"));
@@ -529,8 +529,8 @@ mod tests {
     #[test]
     fn redacts_credentials_but_keeps_the_rest_of_the_url() {
         assert_eq!(
-            redact("https://user:ghp_secret@github.com/dJangg0/Condurrence.git"),
-            "https://github.com/dJangg0/Condurrence.git"
+            redact("https://user:ghp_secret@github.com/dJangg0/Condurence.git"),
+            "https://github.com/dJangg0/Condurence.git"
         );
         assert_eq!(redact("https://github.com/a/b.git"), "https://github.com/a/b.git");
         assert_eq!(redact("git@github.com:a/b.git"), "git@github.com:a/b.git");
@@ -538,8 +538,8 @@ mod tests {
 
     #[test]
     fn builds_clone_urls_for_the_configured_protocol() {
-        assert_eq!(clone_url("dJangg0/Condurrence", "https"), "https://github.com/dJangg0/Condurrence.git");
-        assert_eq!(clone_url("dJangg0/Condurrence", "ssh"), "git@github.com:dJangg0/Condurrence.git");
+        assert_eq!(clone_url("dJangg0/Condurence", "https"), "https://github.com/dJangg0/Condurence.git");
+        assert_eq!(clone_url("dJangg0/Condurence", "ssh"), "git@github.com:dJangg0/Condurence.git");
     }
 
     #[test]
