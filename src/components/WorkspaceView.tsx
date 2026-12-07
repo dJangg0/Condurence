@@ -4,7 +4,7 @@ import { TerminalPane } from "./TerminalPane";
 import { PaneHandle } from "./PaneHandle";
 import { DiffDetail, FileList } from "./DiffViewer";
 import { events, ipc, newSessionId } from "../lib/ipc";
-import { actionAgent } from "../lib/preferences";
+import { ACTION_PROVIDER_LABELS, actionAgent } from "../lib/preferences";
 import type { AgentProvider, FileDiff, RepoGitSettings, WorktreeInfo } from "../types/orchestration";
 import type { PullRequestStatus } from "../types/pulls";
 import { pullButton, type PullAction, type PullButton } from "../lib/pullRequest";
@@ -212,30 +212,26 @@ export function WorkspaceView({
   }, [activePath, prBranch, settings.remote]);
 
   /**
-   * Opens Claude in this workspace to create the PR. The repository's PR preferences are its
+   * Opens the Create PR agent (Settings → Actions) in this workspace to create the PR. The repository's PR preferences are its
    * instructions: it commits, pushes and writes the title and description following them. The PR
    * status poll picks the new PR up once it is open.
    */
   const startCreatePr = async () => {
     if (!activePath || !prBranch) return;
-    // One Claude session creates the PR; a second one in the same worktree would duplicate its commits and push.
+    // One agent session creates the PR; a second one in the same worktree would duplicate its commits and push.
     if (creatingPr) {
-      setNotice({ tone: "info", text: "Claude is already creating this PR. Close its Create PR tab to start over." });
+      setNotice({ tone: "info", text: "This PR is already being created. Close its Create PR tab to start over." });
       return;
     }
     const id = newSessionId();
     try {
-      await ipc.startAgentTask(
-        id,
-        activePath,
-        "create-pr",
-        base,
-        settings.prPreferences,
-        settings.remote,
-        actionAgent("createPr"),
-      );
+      const agent = actionAgent("createPr");
+      await ipc.startAgentTask(id, activePath, "create-pr", base, settings.prPreferences, settings.remote, agent);
       onSessionStart({ id, cwd: activePath, label: "Create PR" });
-      setNotice({ tone: "info", text: `Claude is creating the PR into ${base}, following the repository's PR preferences.` });
+      setNotice({
+        tone: "info",
+        text: `${ACTION_PROVIDER_LABELS[agent.agent]} is creating the PR into ${base}, following the repository's PR preferences.`,
+      });
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
     }
@@ -244,7 +240,7 @@ export function WorkspaceView({
   /** Runs whatever the PR button currently offers: open the create form, resolve conflicts, or merge. */
   const runPullAction = async (action: PullAction) => {
     if (!activePath || !prBranch) return;
-    // Create PR hands the work to Claude, with the repository's PR preferences as its instructions.
+    // Create PR hands the work to its agent, with the repository's PR preferences as its instructions.
     if (action === "create") {
       await startCreatePr();
       return;
@@ -263,7 +259,7 @@ export function WorkspaceView({
       } else {
         const outcome = await ipc.syncWithBase(activePath, prBranch, base, settings.remote);
         if (outcome.conflicts.length > 0) {
-          // Hand the conflicts to Claude in this workspace. The next Resolve press commits and pushes.
+          // Hand the conflicts to the Create PR agent in this workspace. The next Resolve press commits and pushes.
           const id = newSessionId();
           await ipc.startAgentTask(id, activePath, "resolve", base, null, null, actionAgent("createPr"));
           onSessionStart({ id, cwd: activePath, label: "Resolve" });
@@ -280,7 +276,7 @@ export function WorkspaceView({
     }
   };
 
-  /** Opens Claude in this workspace on a review of the branch against the base. */
+  /** Opens the reviewer (Settings → Actions) in this workspace on a review of the branch against the base. */
   const startReview = async () => {
     if (!activePath) return;
     const id = newSessionId();
@@ -336,7 +332,7 @@ export function WorkspaceView({
                   type="button"
                   onClick={() => void startReview()}
                   disabled={!activePath}
-                  title={`Open Claude on a review of this branch against ${base}`}
+                  title={`Open the reviewer on this branch against ${base}`}
                   className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   Review

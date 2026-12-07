@@ -52,9 +52,10 @@ describe("ChangesPanel", () => {
 });
 
 describe("ReviewDrawer", () => {
+  const REVIEWER = { agent: "codex", model: "gpt-6", effort: "high" } as const;
   const drawer = (options = DEFAULT_REVIEW_OPTIONS) =>
     renderToStaticMarkup(
-      <ReviewDrawer options={options} onChange={() => undefined} canStart={true} onStart={() => undefined} />,
+      <ReviewDrawer options={options} reviewer={REVIEWER} onChange={() => undefined} canStart={true} onStart={() => undefined} />,
     );
 
   it("offers the context the reviewer can be given, each as a checkbox", () => {
@@ -66,9 +67,11 @@ describe("ReviewDrawer", () => {
     expect(markup).toContain("Remembered for this repository.");
   });
 
-  it("lets the user choose the reviewer and the verification command", () => {
-    const markup = drawer({ ...DEFAULT_REVIEW_OPTIONS, agent: "codex", testCommand: "npm test" });
-    expect(markup).toContain('<option value="codex" selected="">Codex</option>');
+  it("shows the global reviewer and lets the user set the verification command", () => {
+    const markup = drawer({ ...DEFAULT_REVIEW_OPTIONS, testCommand: "npm test" });
+    expect(markup).toContain("Codex · gpt-6 · high effort");
+    expect(markup).toContain("Settings → Actions");
+    expect(markup).not.toContain("<select");
     expect(markup).toContain('value="npm test"');
     expect(markup).toContain("Start review");
   });
@@ -77,6 +80,7 @@ describe("ReviewDrawer", () => {
     const markup = renderToStaticMarkup(
       <ReviewDrawer
         options={{ ...DEFAULT_REVIEW_OPTIONS, committed: false, uncommitted: false }}
+        reviewer={REVIEWER}
         onChange={() => undefined}
         canStart={false}
         onStart={() => undefined}

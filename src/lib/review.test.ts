@@ -34,24 +34,25 @@ const handoff: TranscriptItem = {
 
 describe("review options", () => {
   it("review both committed and uncommitted work by default, with the goal and handoffs", () => {
-    expect(DEFAULT_REVIEW_OPTIONS).toMatchObject({ committed: true, uncommitted: true, includeGoal: true, agent: "claude" });
+    expect(DEFAULT_REVIEW_OPTIONS).toMatchObject({ committed: true, uncommitted: true, includeGoal: true });
+    expect(DEFAULT_REVIEW_OPTIONS).not.toHaveProperty("agent");
     expect(canStartReview(DEFAULT_REVIEW_OPTIONS)).toBe(true);
     expect(canStartReview({ ...DEFAULT_REVIEW_OPTIONS, committed: false, uncommitted: false })).toBe(false);
   });
 
   it("are remembered per repository and fall back to the defaults", () => {
     const storage = memory();
-    saveReviewOptions("/repo-a", { ...DEFAULT_REVIEW_OPTIONS, focus: "races", agent: "codex" }, storage);
-    expect(loadReviewOptions("/repo-a", storage)).toMatchObject({ focus: "races", agent: "codex" });
+    saveReviewOptions("/repo-a", { ...DEFAULT_REVIEW_OPTIONS, focus: "races", commitLog: true }, storage);
+    expect(loadReviewOptions("/repo-a", storage)).toMatchObject({ focus: "races", commitLog: true });
     expect(loadReviewOptions("/repo-b", storage)).toEqual(DEFAULT_REVIEW_OPTIONS);
   });
 
-  it("survive a damaged record, an unknown agent, and no storage at all", () => {
+  it("survive a damaged record, a reviewer saved before it became global, and no storage at all", () => {
     const storage = memory();
     storage.setItem("condurence.review./repo", "not json");
     expect(loadReviewOptions("/repo", storage)).toEqual(DEFAULT_REVIEW_OPTIONS);
-    storage.setItem("condurence.review./repo", JSON.stringify({ agent: "gemini" }));
-    expect(loadReviewOptions("/repo", storage).agent).toBe("claude");
+    storage.setItem("condurence.review./repo", JSON.stringify({ agent: "codex", focus: "races", committed: "yes" }));
+    expect(loadReviewOptions("/repo", storage)).toEqual({ ...DEFAULT_REVIEW_OPTIONS, focus: "races" });
     expect(loadReviewOptions("/repo", undefined)).toEqual(DEFAULT_REVIEW_OPTIONS);
     expect(() => saveReviewOptions("/repo", DEFAULT_REVIEW_OPTIONS, undefined)).not.toThrow();
   });

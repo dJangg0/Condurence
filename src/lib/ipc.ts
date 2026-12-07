@@ -22,6 +22,9 @@ import type {
   WorktreeInfo,
 } from "../types/orchestration";
 import type { ProviderAuth } from "../types/providers";
+
+/** The agent, model and effort an action runs with. Null model or effort leaves it to the CLI. */
+export type ActionChoice = { agent: AgentProvider; model: string | null; effort: string | null };
 import type { GitHubAccount, GitHubRepoConnection, GitHubRepoSummary } from "../types/github";
 import type { BranchPull, PullRequestDraft, PullRequestStatus, SyncOutcome } from "../types/pulls";
 import type { ReviewContextPayload } from "./review";
@@ -39,6 +42,9 @@ export const ipc = {
   providerAuthStatus: () => invoke<ProviderAuth[]>("provider_auth_status"),
   providerStartSignIn: (sessionId: string, provider: string) =>
     invoke<void>("provider_start_sign_in", { sessionId, provider }),
+  /** Saves a Gemini API key to the OS credential store; `agy` then runs on the Gemini API. */
+  geminiSaveApiKey: (key: string) => invoke<void>("gemini_save_api_key", { key }),
+  geminiRemoveApiKey: () => invoke<void>("gemini_remove_api_key"),
   githubCloneRepository: (nameWithOwner: string) => invoke<string>("github_clone_repository", { nameWithOwner }),
 
   openRepository: (path: string) => invoke<RepoMetadata>("open_repository", { path }),
@@ -95,7 +101,8 @@ export const ipc = {
     base: string,
     preferences: string | null = null,
     remote: string | null = null,
-    agent: { model: string | null; effort: string | null } = { model: null, effort: null },
+    /** The action's global agent, model and effort, from `actionAgent`. */
+    agent: ActionChoice = { agent: "claude", model: null, effort: null },
   ) => invoke<void>("start_agent_task", { sessionId, worktreePath, task, base, preferences, remote, ...agent }),
   getGitDiff: (worktreePath: string) => invoke<FileDiff[]>("get_git_diff", { worktreePath }),
   getBranchDiff: (worktreePath: string, base: string) => invoke<FileDiff[]>("get_branch_diff", { worktreePath, base }),
@@ -109,10 +116,10 @@ export const ipc = {
     sessionId: string,
     worktreePath: string,
     base: string,
-    agent: string,
     context: ReviewContextPayload,
-    choice: { model: string | null; effort: string | null } = { model: null, effort: null },
-  ) => invoke<void>("start_review", { sessionId, worktreePath, base, agent, context, ...choice }),
+    /** The reviewer's global agent, model and effort, from `actionAgent("review")`. */
+    choice: ActionChoice = { agent: "claude", model: null, effort: null },
+  ) => invoke<void>("start_review", { sessionId, worktreePath, base, context, ...choice }),
   watchWorkspace: (worktreePath: string) => invoke<string>("watch_workspace", { worktreePath }),
   unwatchWorkspace: (worktreePath: string) => invoke<void>("unwatch_workspace", { worktreePath }),
 

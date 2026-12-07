@@ -15,6 +15,7 @@ import { ModelPicker } from "./ModelPicker";
 import { RoleForm } from "./RoleForm";
 import { applyRole, followsRole, NO_ROLE, type Role, type RoleInfo } from "../lib/roles";
 import { enforcementNote } from "../lib/enforcement";
+import { agyModelHasLevel } from "../lib/models";
 import {
   DEFAULT_SILENCE_TIMEOUT_SEC,
   MAX_RETRIES_LIMIT,
@@ -246,11 +247,12 @@ export function NodeInspector({
         >
           <option value="">Default</option>
           {EFFORT_LEVELS.map((level) => {
-            const supported = data.provider !== "gemini" || (level !== "minimal" && level !== "ultra");
+            const supported =
+              data.provider !== "gemini" || (level !== "minimal" && level !== "ultra" && !agyModelHasLevel(data.model));
             return (
               <option key={level} value={level} disabled={!supported}>
                 {level}
-                {supported ? "" : " (unsupported by Antigravity CLI)"}
+                {supported ? "" : agyModelHasLevel(data.model) ? " (the model's name sets it)" : " (unsupported by Antigravity CLI)"}
               </option>
             );
           })}

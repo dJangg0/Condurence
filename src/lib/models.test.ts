@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { unlistedModelNote } from "./models";
+import { agyModelHasLevel, unlistedModelNote } from "./models";
 import type { ModelOption } from "../types/orchestration";
 
 const listed: ModelOption[] = [
@@ -23,5 +23,14 @@ describe("unlistedModelNote", () => {
 
   it("never warns about Claude, whose list is curated", () => {
     expect(unlistedModelNote("claude", "claude-whatever-9", [{ id: "opus", label: "Opus", note: null }])).toBeNull();
+  });
+});
+
+describe("agyModelHasLevel", () => {
+  it("spots Antigravity models whose name sets the effort", () => {
+    expect(agyModelHasLevel("gemini-4-hydrogen-low")).toBe(true);
+    expect(agyModelHasLevel(" gemini-4-neon-xhigh ")).toBe(true);
+    expect(agyModelHasLevel("gemini-4-neon")).toBe(false);
+    expect(agyModelHasLevel("")).toBe(false);
   });
 });

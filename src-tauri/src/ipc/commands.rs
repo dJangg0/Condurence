@@ -341,10 +341,12 @@ pub async fn sync_with_base(
     pulls::sync_with_base(Path::new(&worktree_path), &branch, &base, &remote).await
 }
 
-/// Opens Claude in the workspace on a `review`, `resolve` or `create-pr` prompt, with the chosen
-/// model and reasoning effort when given (empty or absent leaves each to Claude Code's default). The prompt is built in the
-/// backend from a fixed template, so the frontend never supplies agent instructions.
+/// Opens the action's agent in the workspace on a `review`, `resolve` or `create-pr` prompt. The
+/// agent, model and reasoning effort are the global choice from Settings → Actions (an absent agent
+/// is Claude, and an empty model or effort leaves it to the CLI). The prompt is built in the backend
+/// from a fixed template, so the frontend never supplies agent instructions.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn start_agent_task(
     runtime: Runtime<'_>,
     session_id: String,
@@ -353,34 +355,20 @@ pub fn start_agent_task(
     base: String,
     preferences: Option<String>,
     remote: Option<String>,
+    agent: Option<String>,
     model: Option<String>,
     effort: Option<String>,
 ) -> AppResult<()> {
-    let claude = resolver::resolve_provider("claude")
-        .ok_or_else(|| AppError::msg("'claude' was not found on your PATH"))?;
-    let cwd = PathBuf::from(&worktree_path);
-    if !cwd.is_dir() {
-        crate::error::bail!("'{worktree_path}' is not a directory");
-    }
+    let provider = parse_provider(agent.as_deref().unwrap_or("claude"))?;
     let prompt = pulls::task_prompt(&task, &base, preferences.as_deref(), remote.as_deref())?;
-    let mut args = pulls::agent_args(model.as_deref(), effort.as_deref())?;
-    args.push(prompt);
-    runtime.db.record_pty_session(&session_id, None, None, &cwd, "claude", now_ms())?;
-    runtime.pty.spawn(SpawnSpec {
-        session_id,
-        cwd,
-        program: claude.to_string_lossy().into_owned(),
-        args,
-        env: vec![],
-        cols: DEFAULT_COLS,
-        rows: DEFAULT_ROWS,
-    })?;
-    Ok(())
+    spawn_action(runtime, session_id, &worktree_path, provider, model.as_deref(), effort.as_deref(), prompt)
 }
 
-/// Starts a review in a worktree with the agent the user chose and the context they configured. The
-/// agent runs in a terminal that stays open, so the reviewer's findings are read where they appear.
+/// Starts a review in a worktree with the context the user chose, run by the reviewer set in
+/// Settings → Actions. The agent runs in a terminal that stays open, so the reviewer's findings are
+/// read where they appear.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn start_review(
     runtime: Runtime<'_>,
     session_id: String,
@@ -392,29 +380,34 @@ pub fn start_review(
     effort: Option<String>,
 ) -> AppResult<()> {
     let provider = parse_provider(&agent)?;
-    if !matches!(provider, AgentProvider::Claude | AgentProvider::Codex) {
-        crate::error::bail!("Reviews run with Claude or Codex");
-    }
+    let prompt = pulls::review_prompt(&base, &context)?;
+    spawn_action(runtime, session_id, &worktree_path, provider, model.as_deref(), effort.as_deref(), prompt)
+}
+
+/// Opens `provider` interactively in the worktree on `prompt`, with the action's model and effort.
+fn spawn_action(
+    runtime: Runtime<'_>,
+    session_id: String,
+    worktree_path: &str,
+    provider: AgentProvider,
+    model: Option<&str>,
+    effort: Option<&str>,
+    prompt: String,
+) -> AppResult<()> {
     let program = resolver::resolve_provider(provider.binary())
         .ok_or_else(|| AppError::msg(format!("'{}' was not found on your PATH", provider.binary())))?;
-    let cwd = PathBuf::from(&worktree_path);
+    let cwd = PathBuf::from(worktree_path);
     if !cwd.is_dir() {
         crate::error::bail!("'{worktree_path}' is not a directory");
     }
-    let prompt = pulls::review_prompt(&base, &context)?;
-    // The review model and effort in Settings are Claude's; a Codex review keeps Codex's defaults.
-    let mut args = match provider {
-        AgentProvider::Claude => pulls::agent_args(model.as_deref(), effort.as_deref())?,
-        _ => Vec::new(),
-    };
-    args.push(prompt);
+    let (args, env) = pulls::action_invocation(provider, model, effort, prompt)?;
     runtime.db.record_pty_session(&session_id, None, None, &cwd, provider.binary(), now_ms())?;
     runtime.pty.spawn(SpawnSpec {
         session_id,
         cwd,
         program: program.to_string_lossy().into_owned(),
         args,
-        env: vec![],
+        env,
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
     })?;
@@ -423,16 +416,30 @@ pub fn start_review(
 
 // ---------------------------------------------------------------- provider sign-in
 
-/// Sign-in state for the Claude, Codex and OpenCode CLIs.
+/// Sign-in state for the Claude, Codex, Gemini (`agy`) and OpenCode CLIs.
 #[tauri::command]
 pub async fn provider_auth_status() -> AppResult<Vec<ProviderAuth>> {
-    let [a, b, c] = auth::SIGN_IN_PROVIDERS;
-    let binaries = [
-        resolver::resolve_provider(a.binary()),
-        resolver::resolve_provider(b.binary()),
-        resolver::resolve_provider(c.binary()),
-    ];
+    let binaries = auth::SIGN_IN_PROVIDERS.map(|provider| resolver::resolve_provider(provider.binary()));
+    // The first status read may wait on the credential store, so it runs off the async workers.
+    tokio::task::spawn_blocking(auth::gemini_key::is_saved).await.ok();
     Ok(auth::all_statuses(binaries).await)
+}
+
+/// Saves a Gemini API key to the OS credential store. From then on every `agy` run, terminal and
+/// model list uses the Gemini API with it, instead of the Google account sign-in.
+#[tauri::command]
+pub async fn gemini_save_api_key(key: String) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || auth::gemini_key::set(&key))
+        .await
+        .map_err(|error| AppError::msg(format!("saving the key failed: {error}")))?
+}
+
+/// Removes the saved Gemini API key, so `agy` goes back to the Google account sign-in.
+#[tauri::command]
+pub async fn gemini_remove_api_key() -> AppResult<()> {
+    tokio::task::spawn_blocking(auth::gemini_key::clear)
+        .await
+        .map_err(|error| AppError::msg(format!("removing the key failed: {error}")))?
 }
 
 /// Runs the provider CLI's own login flow in a PTY, shown in the normal terminal pane.
@@ -444,7 +451,7 @@ pub fn provider_start_sign_in(runtime: Runtime<'_>, session_id: String, provider
     let binary = resolver::resolve_provider(parsed.binary())
         .ok_or_else(|| AppError::msg(format!("'{}' was not found on your PATH", parsed.binary())))?;
     let cwd = home_or_root();
-    let command = format!("{} {}", parsed.binary(), args.join(" "));
+    let command = format!("{} {}", parsed.binary(), args.join(" ")).trim_end().to_string();
     runtime.db.record_pty_session(&session_id, None, None, &cwd, &command, now_ms())?;
     runtime.pty.spawn(SpawnSpec {
         session_id,
@@ -490,8 +497,10 @@ pub fn spawn_agent_pty(
         let binary = resolver::resolve_provider(parsed.binary()).ok_or_else(|| {
             AppError::msg(format!("'{}' was not found on your PATH", parsed.binary()))
         })?;
-        (binary.to_string_lossy().into_owned(), vec![])
+        let args = if parsed == AgentProvider::Gemini { auth::gemini_key::agy_args() } else { vec![] };
+        (binary.to_string_lossy().into_owned(), args)
     };
+    let env = if provider == "gemini" { auth::gemini_key::agy_env() } else { vec![] };
 
     runtime.db.record_pty_session(&session_id, None, None, &cwd_path, &program, now_ms())?;
     runtime.pty.spawn(SpawnSpec {
@@ -499,7 +508,7 @@ pub fn spawn_agent_pty(
         cwd: cwd_path,
         program,
         args,
-        env: vec![],
+        env,
         cols: cols.unwrap_or(DEFAULT_COLS),
         rows: rows.unwrap_or(DEFAULT_ROWS),
     })?;

@@ -31,6 +31,7 @@ type AccountRow = {
 const PROVIDER_ROWS: Array<{ id: string; label: string; monogram: string }> = [
   { id: "claude", label: "Claude Code", monogram: "C" },
   { id: "codex", label: "ChatGPT (Codex)", monogram: "G" },
+  { id: "gemini", label: "Gemini (Antigravity)", monogram: "Ge" },
   { id: "opencode", label: "OpenCode", monogram: "O" },
 ];
 

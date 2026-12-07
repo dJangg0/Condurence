@@ -13,6 +13,8 @@ use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::git::remotes;
 use crate::github;
+use crate::graph::AgentProvider;
+use crate::mcp::compiler;
 
 const PR_TIMEOUT: Duration = Duration::from_secs(60);
 const PULL_FIELDS: &str = "number,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid";
@@ -545,32 +547,80 @@ pub fn review_prompt(base: &str, context: &ReviewContext) -> AppResult<String> {
     Ok(out)
 }
 
-/// Reasoning effort levels Claude Code's `--effort` flag accepts.
-pub const CLAUDE_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The reasoning effort levels each provider's CLI accepts for an action. Mirrors `ACTION_EFFORTS`
+/// in `src/lib/preferences.ts`. OpenCode takes the level as a model variant, so it needs a model.
+pub fn action_effort_levels(provider: AgentProvider) -> &'static [&'static str] {
+    match provider {
+        AgentProvider::Claude | AgentProvider::Gemini => &["low", "medium", "high", "xhigh", "max"],
+        AgentProvider::Codex => &["minimal", "low", "medium", "high", "xhigh"],
+        AgentProvider::Opencode => &["low", "medium", "high", "max"],
+    }
+}
 
-/// The `--model` and `--effort` arguments for an action's Claude session. An empty or absent value
-/// leaves that choice to Claude Code. A model must look like a model id, so it can never be read as
-/// another flag, and an effort must be one of the levels Claude Code accepts.
-pub fn agent_args(model: Option<&str>, effort: Option<&str>) -> AppResult<Vec<String>> {
-    let mut args = Vec::new();
+/// How an action (Create PR, resolve conflicts, review) opens its agent: the arguments of an
+/// interactive session that starts on `prompt`, and any environment it needs. The model and effort
+/// are the global choice from Settings; an empty or absent value leaves it to the CLI. A model must
+/// look like a model id, so it can never be read as another flag, and an effort must be a level the
+/// provider accepts.
+pub fn action_invocation(
+    provider: AgentProvider,
+    model: Option<&str>,
+    effort: Option<&str>,
+    prompt: String,
+) -> AppResult<(Vec<String>, Vec<(String, String)>)> {
     let model = model.map(str::trim).unwrap_or("");
     if !model.is_empty() {
         let valid = model.len() <= 128
             && !model.starts_with('-')
-            && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '[' | ']' | '@'));
+            && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '[' | ']' | '@' | '#'));
         if !valid {
             crate::error::bail!("'{model}' is not a valid model name");
         }
-        args.extend(["--model".into(), model.into()]);
     }
     let effort = effort.map(str::trim).unwrap_or("");
-    if !effort.is_empty() {
-        if !CLAUDE_EFFORT_LEVELS.contains(&effort) {
-            crate::error::bail!("'{effort}' is not a reasoning effort Claude Code accepts");
-        }
-        args.extend(["--effort".into(), effort.into()]);
+    if !effort.is_empty() && !action_effort_levels(provider).contains(&effort) {
+        crate::error::bail!("'{effort}' is not a reasoning effort {} accepts", provider_label(provider));
     }
-    Ok(args)
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    match provider {
+        AgentProvider::Claude => {
+            compiler::push_model(&mut args, model, "--model");
+            if !effort.is_empty() {
+                args.extend(["--effort".into(), effort.into()]);
+            }
+            args.push(prompt);
+        }
+        AgentProvider::Codex => {
+            compiler::push_model(&mut args, model, "-m");
+            if !effort.is_empty() {
+                args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
+            }
+            args.push(prompt);
+        }
+        AgentProvider::Gemini => {
+            compiler::push_model(&mut args, model, "--model");
+            compiler::push_agy_effort(&mut args, model, effort);
+            args.extend(crate::auth::gemini_key::agy_args());
+            env.extend(crate::auth::gemini_key::agy_env());
+            args.extend(["-i".into(), prompt]);
+        }
+        AgentProvider::Opencode => {
+            compiler::push_model(&mut args, &compiler::opencode_model(model, effort), "-m");
+            args.extend(["--prompt".into(), prompt]);
+        }
+    }
+    Ok((args, env))
+}
+
+/// The provider's name as Settings shows it.
+pub fn provider_label(provider: AgentProvider) -> &'static str {
+    match provider {
+        AgentProvider::Claude => "Claude Code",
+        AgentProvider::Codex => "Codex",
+        AgentProvider::Gemini => "Gemini",
+        AgentProvider::Opencode => "OpenCode",
+    }
 }
 
 /// The first message an agent receives when it opens in a workspace. Only the base branch is
@@ -827,15 +877,44 @@ mod tests {
 
     #[test]
     fn an_action_model_and_effort_become_flags_and_odd_values_are_refused() {
-        assert!(agent_args(None, None).unwrap().is_empty());
-        assert!(agent_args(Some("  "), Some("")).unwrap().is_empty());
-        assert_eq!(agent_args(Some(" claude-sonnet-5-5 "), None).unwrap(), vec!["--model", "claude-sonnet-5-5"]);
-        assert_eq!(agent_args(Some("opus[1m]"), Some("high")).unwrap(), vec!["--model", "opus[1m]", "--effort", "high"]);
-        assert_eq!(agent_args(None, Some("low")).unwrap(), vec!["--effort", "low"]);
-        assert!(agent_args(Some("--dangerously-skip-permissions"), None).is_err());
-        assert!(agent_args(Some("opus; rm -rf"), None).is_err());
-        assert!(agent_args(None, Some("ultra")).is_err());
-        assert!(agent_args(None, Some("--yolo")).is_err());
+        let args = |provider, model, effort| action_invocation(provider, model, effort, "PROMPT".into()).map(|(args, _)| args);
+        assert_eq!(args(AgentProvider::Claude, None, None).unwrap(), vec!["PROMPT"]);
+        assert_eq!(args(AgentProvider::Claude, Some("  "), Some("")).unwrap(), vec!["PROMPT"]);
+        assert_eq!(args(AgentProvider::Claude, Some(" claude-sonnet-5-5 "), None).unwrap(), vec!["--model", "claude-sonnet-5-5", "PROMPT"]);
+        assert_eq!(
+            args(AgentProvider::Claude, Some("opus[1m]"), Some("high")).unwrap(),
+            vec!["--model", "opus[1m]", "--effort", "high", "PROMPT"]
+        );
+        assert!(args(AgentProvider::Claude, Some("--dangerously-skip-permissions"), None).is_err());
+        assert!(args(AgentProvider::Claude, Some("opus; rm -rf"), None).is_err());
+        assert!(args(AgentProvider::Claude, None, Some("ultra")).is_err());
+        assert!(args(AgentProvider::Claude, None, Some("--yolo")).is_err());
+    }
+
+    #[test]
+    fn every_provider_opens_an_action_with_its_own_flags() {
+        let args = |provider, model, effort| action_invocation(provider, model, effort, "PROMPT".into()).unwrap().0;
+        assert_eq!(
+            args(AgentProvider::Codex, Some("gpt-6"), Some("minimal")),
+            vec!["-m", "gpt-6", "-c", "model_reasoning_effort=\"minimal\"", "PROMPT"]
+        );
+        assert_eq!(
+            args(AgentProvider::Gemini, None, Some("xhigh")),
+            vec!["--effort", "xhigh", "-i", "PROMPT"]
+        );
+        // agy refuses --effort for a model that names its own level.
+        assert_eq!(
+            args(AgentProvider::Gemini, Some("gemini-4-neon-high"), Some("xhigh")),
+            vec!["--model", "gemini-4-neon-high", "-i", "PROMPT"]
+        );
+        assert_eq!(
+            args(AgentProvider::Opencode, Some("anthropic/claude-opus-5-5"), Some("max")),
+            vec!["-m", "anthropic/claude-opus-5-5#max", "--prompt", "PROMPT"]
+        );
+        assert_eq!(args(AgentProvider::Opencode, None, Some("max")), vec!["--prompt", "PROMPT"], "a variant needs a model");
+        // Each provider only takes its own levels.
+        assert!(action_invocation(AgentProvider::Codex, None, Some("max"), "P".into()).is_err());
+        assert!(action_invocation(AgentProvider::Claude, None, Some("minimal"), "P".into()).is_err());
     }
 
     #[test]

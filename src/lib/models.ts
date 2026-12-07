@@ -10,3 +10,12 @@ export function unlistedModelNote(provider: AgentProvider, value: string, models
   if (models.some((model) => model.id === value)) return null;
   return `Not in the models ${PROVIDER_LABELS[provider]} lists. If its CLI does not accept this name, the run fails when it starts.`;
 }
+
+/**
+ * Whether an Antigravity (`agy`) model id names its own effort level, such as `gemini-4-hydrogen-low`.
+ * `agy` refuses `--effort` for those, so the level in the name is the one used. Mirrors
+ * `agy_model_has_level` in `src-tauri/src/mcp/compiler.rs`.
+ */
+export function agyModelHasLevel(model: string): boolean {
+  return /-(low|medium|high|xhigh|max)$/.test(model.trim());
+}

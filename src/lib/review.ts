@@ -1,8 +1,9 @@
 import type { TranscriptItem } from "./history";
 
-export type ReviewAgent = "claude" | "codex";
-
-/** What the review drawer offers. It is remembered per repository, so a review is one click. */
+/**
+ * What the review drawer offers. It is remembered per repository, so a review is one click. The
+ * reviewer itself (agent, model, effort) is global, in Settings → Actions.
+ */
 export type ReviewOptions = {
   committed: boolean;
   uncommitted: boolean;
@@ -11,7 +12,6 @@ export type ReviewOptions = {
   includeHandoffs: boolean;
   testCommand: string;
   focus: string;
-  agent: ReviewAgent;
 };
 
 export const DEFAULT_REVIEW_OPTIONS: ReviewOptions = {
@@ -22,7 +22,6 @@ export const DEFAULT_REVIEW_OPTIONS: ReviewOptions = {
   includeHandoffs: true,
   testCommand: "",
   focus: "",
-  agent: "claude",
 };
 
 /** The context the backend turns into the review prompt. Matches `ReviewContext` in `pulls`. */
@@ -81,12 +80,13 @@ export function loadReviewOptions(repoPath: string, storage: KeyValueStorage | u
   try {
     const stored = storage?.getItem(keyFor(repoPath));
     if (!stored) return { ...DEFAULT_REVIEW_OPTIONS };
-    const parsed = JSON.parse(stored) as Partial<ReviewOptions>;
-    return {
-      ...DEFAULT_REVIEW_OPTIONS,
-      ...parsed,
-      agent: parsed.agent === "codex" ? "codex" : "claude",
-    };
+    const parsed = JSON.parse(stored) as Partial<Record<keyof ReviewOptions, unknown>>;
+    // Only the known options are kept. A reviewer agent saved here before it became global is dropped.
+    const options = { ...DEFAULT_REVIEW_OPTIONS };
+    for (const key of Object.keys(DEFAULT_REVIEW_OPTIONS) as Array<keyof ReviewOptions>) {
+      if (typeof parsed[key] === typeof DEFAULT_REVIEW_OPTIONS[key]) (options as Record<string, unknown>)[key] = parsed[key];
+    }
+    return options;
   } catch {
     return { ...DEFAULT_REVIEW_OPTIONS };
   }

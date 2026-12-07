@@ -1,8 +1,11 @@
-//! Sign-in state for the agent CLIs (Claude Code, Codex/ChatGPT, OpenCode).
+//! Sign-in state for the agent CLIs (Claude Code, Codex/ChatGPT, Gemini via `agy`, OpenCode).
 //!
-//! Condurence wraps CLIs the user is already signed into, so it never handles
+//! Condurence wraps CLIs the user is already signed into, so it never handles their
 //! credentials. Status comes from each CLI's own status command, and signing in runs the
-//! CLI's own login flow in a PTY, shown in the normal terminal pane.
+//! CLI's own login flow in a PTY, shown in the normal terminal pane. The one exception is the
+//! optional Gemini API key, which lives in the OS credential store (see [`gemini_key`]).
+
+pub mod gemini_key;
 
 use std::path::Path;
 use std::process::Stdio;
@@ -16,7 +19,8 @@ use crate::graph::AgentProvider;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The providers that can be signed in from the app, in display order.
-pub const SIGN_IN_PROVIDERS: [AgentProvider; 3] = [AgentProvider::Claude, AgentProvider::Codex, AgentProvider::Opencode];
+pub const SIGN_IN_PROVIDERS: [AgentProvider; 4] =
+    [AgentProvider::Claude, AgentProvider::Codex, AgentProvider::Gemini, AgentProvider::Opencode];
 
 /// A labelled detail row for the Agents settings page, such as `Email` / `me@example.com`.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -28,7 +32,7 @@ pub struct AuthField {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAuth {
-    /// Provider id: `claude`, `codex` or `opencode`.
+    /// Provider id: `claude`, `codex`, `gemini` or `opencode`.
     pub provider: String,
     /// False when the CLI binary cannot be found.
     pub installed: bool,
@@ -39,6 +43,8 @@ pub struct ProviderAuth {
     pub fields: Vec<AuthField>,
     /// The resolved CLI executable, when installed.
     pub path: Option<String>,
+    /// Gemini only: an API key is saved, so `agy` runs on the Gemini API rather than a Google sign-in.
+    pub api_key_saved: bool,
 }
 
 /// Arguments that start the interactive login flow for a provider. `None` when the app
@@ -48,29 +54,45 @@ pub fn sign_in_args(provider: AgentProvider) -> Option<Vec<String>> {
         AgentProvider::Claude => &["auth", "login"],
         AgentProvider::Codex => &["login"],
         AgentProvider::Opencode => &["auth", "login"],
-        AgentProvider::Gemini => return None,
+        // `agy` has no login subcommand: launched bare, it starts the Google sign-in when signed out.
+        AgentProvider::Gemini => &[],
     };
     Some(args.iter().map(|arg| arg.to_string()).collect())
 }
 
 /// Status for one provider. `binary` is `None` when the CLI is not installed.
 pub async fn provider_status(provider: AgentProvider, binary: Option<&Path>) -> ProviderAuth {
-    let id = provider.binary().to_string();
+    let id = provider_id(provider).to_string();
+    let api_key_saved = provider == AgentProvider::Gemini && gemini_key::is_saved();
     let Some(binary) = binary else {
-        return ProviderAuth { provider: id, installed: false, logged_in: false, detail: None, fields: vec![], path: None };
+        return ProviderAuth { provider: id, installed: false, logged_in: false, detail: None, fields: vec![], path: None, api_key_saved };
     };
+    let path = Some(binary.to_string_lossy().into_owned());
+    // With a saved key every `agy` run uses the Gemini API, so the account sign-in is not consulted.
+    if api_key_saved {
+        return ProviderAuth {
+            provider: id,
+            installed: true,
+            logged_in: true,
+            detail: Some("Gemini API key".into()),
+            fields: vec![field("Login method", "Gemini API key"), field("Stored in", gemini_key::STORE_NAME)],
+            path,
+            api_key_saved,
+        };
+    }
     let args: &[&str] = match provider {
         AgentProvider::Claude => &["auth", "status", "--json"],
         AgentProvider::Codex => &["login", "status"],
         AgentProvider::Opencode => &["auth", "list", "--format", "json"],
-        AgentProvider::Gemini => &[],
+        // `agy usage` prints the account's quota when signed in and asks to sign in otherwise.
+        AgentProvider::Gemini => &["usage"],
     };
     let text = run_status(binary, args).await;
     let parsed = text.as_deref().and_then(|text| match provider {
         AgentProvider::Claude => parse_claude(text),
         AgentProvider::Codex => parse_codex(text),
         AgentProvider::Opencode => parse_opencode(text),
-        AgentProvider::Gemini => None,
+        AgentProvider::Gemini => parse_agy(text),
     });
     let (logged_in, detail) = parsed.unwrap_or((false, None));
     let fields = match (&text, logged_in) {
@@ -83,19 +105,29 @@ pub async fn provider_status(provider: AgentProvider, binary: Option<&Path>) -> 
         logged_in,
         detail,
         fields,
-        path: Some(binary.to_string_lossy().into_owned()),
+        path,
+        api_key_saved,
+    }
+}
+
+/// The provider id the frontend uses. Gemini's binary is `agy`, but its id stays `gemini`.
+fn provider_id(provider: AgentProvider) -> &'static str {
+    match provider {
+        AgentProvider::Gemini => "gemini",
+        other => other.binary(),
     }
 }
 
 /// Status for every sign-in provider, checked concurrently.
-pub async fn all_statuses(binaries: [Option<std::path::PathBuf>; 3]) -> Vec<ProviderAuth> {
-    let [claude, codex, opencode] = binaries;
-    let (a, b, c) = tokio::join!(
-        provider_status(SIGN_IN_PROVIDERS[0], claude.as_deref()),
-        provider_status(SIGN_IN_PROVIDERS[1], codex.as_deref()),
-        provider_status(SIGN_IN_PROVIDERS[2], opencode.as_deref()),
+pub async fn all_statuses(binaries: [Option<std::path::PathBuf>; 4]) -> Vec<ProviderAuth> {
+    let [a, b, c, d] = binaries;
+    let (a, b, c, d) = tokio::join!(
+        provider_status(SIGN_IN_PROVIDERS[0], a.as_deref()),
+        provider_status(SIGN_IN_PROVIDERS[1], b.as_deref()),
+        provider_status(SIGN_IN_PROVIDERS[2], c.as_deref()),
+        provider_status(SIGN_IN_PROVIDERS[3], d.as_deref()),
     );
-    vec![a, b, c]
+    vec![a, b, c, d]
 }
 
 /// Runs a status command and returns stdout and stderr joined, or `None` if it could not run.
@@ -152,7 +184,11 @@ pub fn fields_of(provider: AgentProvider, text: &str) -> Vec<AuthField> {
             Some((true, Some(count))) => vec![field("Connected", count)],
             _ => vec![],
         },
-        AgentProvider::Gemini => vec![],
+        AgentProvider::Gemini => {
+            let mut rows = vec![field("Login method", "Google account")];
+            rows.extend(agy_quotas(&strip_ansi(text)).into_iter().map(|(name, left)| field(&name, format!("{left} of the limit left"))));
+            rows
+        }
     }
 }
 
@@ -190,6 +226,31 @@ fn claude_fields(text: &str) -> Vec<AuthField> {
         rows.push(field("Email", email));
     }
     rows
+}
+
+/// `agy usage`: one `name<TAB>label<TAB>remaining<TAB>reset` line per quota when signed in, and
+/// "Please sign in to view account usage" when not.
+pub fn parse_agy(text: &str) -> Option<(bool, Option<String>)> {
+    let clean = strip_ansi(text);
+    if clean.to_ascii_lowercase().contains("sign in") {
+        return Some((false, None));
+    }
+    if agy_quotas(&clean).is_empty() {
+        return None;
+    }
+    Some((true, Some("Google account".into())))
+}
+
+/// `(name, remaining)` for each quota line of `agy usage`, such as `("Gemini Models", "100%")`.
+fn agy_quotas(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let remaining = columns.iter().find(|c| c.ends_with('%'))?;
+            let name = columns.first().filter(|name| !name.is_empty() && !name.ends_with('%'))?;
+            Some((name.to_string(), remaining.to_string()))
+        })
+        .collect()
 }
 
 /// `codex login status`: "Logged in using ChatGPT", "Logged in using an API key", "Not logged in".
@@ -345,10 +406,23 @@ mod tests {
     }
 
     #[test]
+    fn agy_usage_reads_signed_in_and_signed_out() {
+        let signed_in = "Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-14T07:59:47Z\n";
+        assert_eq!(parse_agy(signed_in), Some((true, Some("Google account".into()))));
+        assert_eq!(
+            fields_of(AgentProvider::Gemini, signed_in),
+            vec![field("Login method", "Google account"), field("Gemini Models", "100% of the limit left")]
+        );
+        let signed_out = "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n";
+        assert_eq!(parse_agy(signed_out), Some((false, None)));
+        assert_eq!(parse_agy("something unexpected"), None);
+    }
+
+    #[test]
     fn sign_in_commands() {
         assert_eq!(sign_in_args(AgentProvider::Claude), Some(vec!["auth".into(), "login".into()]));
         assert_eq!(sign_in_args(AgentProvider::Codex), Some(vec!["login".into()]));
         assert_eq!(sign_in_args(AgentProvider::Opencode), Some(vec!["auth".into(), "login".into()]));
-        assert_eq!(sign_in_args(AgentProvider::Gemini), None);
+        assert_eq!(sign_in_args(AgentProvider::Gemini), Some(vec![]), "agy signs in when launched bare");
     }
 }

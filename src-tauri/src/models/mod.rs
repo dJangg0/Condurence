@@ -149,8 +149,12 @@ fn codex_cache_path(home: &Path) -> PathBuf {
 /// Runs `<binary> <args>` and returns its stdout. `None` when there is no binary, the command
 /// fails, or it runs past `LIST_TIMEOUT`.
 async fn run_cli(binary: Option<&Path>, args: &[&str]) -> Option<String> {
+    run_cli_with(binary, args, &[]).await
+}
+
+async fn run_cli_with(binary: Option<&Path>, args: &[&str], env: &[(String, String)]) -> Option<String> {
     let mut command = Command::new(binary?);
-    command.args(args).env("NO_COLOR", "1").stdin(Stdio::null()).kill_on_drop(true);
+    command.args(args).envs(env.iter().map(|(k, v)| (k, v))).env("NO_COLOR", "1").stdin(Stdio::null()).kill_on_drop(true);
     match tokio::time::timeout(LIST_TIMEOUT, command.output()).await {
         Ok(Ok(output)) if output.status.success() => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
         _ => None,
@@ -163,7 +167,14 @@ pub async fn list_models(provider: AgentProvider, binary: Option<&Path>, home: &
     match provider {
         AgentProvider::Claude => claude_models(),
         AgentProvider::Gemini => {
-            let discovered = run_cli(binary, &["models"]).await.map(|text| parse_agy_models(&text)).unwrap_or_default();
+            // With a saved API key `agy` lists the Gemini API's models, which differ from an account's.
+            // The first key read may wait on the credential store, so it runs off the async workers.
+            let (mut args, env) = tokio::task::spawn_blocking(|| (crate::auth::gemini_key::agy_args(), crate::auth::gemini_key::agy_env()))
+                .await
+                .unwrap_or_default();
+            args.push("models".into());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let discovered = run_cli_with(binary, &args, &env).await.map(|text| parse_agy_models(&text)).unwrap_or_default();
             if discovered.is_empty() { gemini_models() } else { discovered }
         }
         AgentProvider::Codex => {

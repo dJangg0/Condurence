@@ -75,6 +75,8 @@ pub fn run() {
             ipc::commands::start_agent_task,
             ipc::commands::provider_auth_status,
             ipc::commands::provider_start_sign_in,
+            ipc::commands::gemini_save_api_key,
+            ipc::commands::gemini_remove_api_key,
             ipc::commands::list_provider_models,
             ipc::commands::watch_workspace,
             ipc::commands::unwatch_workspace,

@@ -6,7 +6,7 @@ import { RefreshIcon } from "./icons";
 import { TerminalPane } from "./TerminalPane";
 import { ipc, newSessionId } from "../lib/ipc";
 import { watchWorkspaceDirty } from "../lib/workspaceWatch";
-import { actionAgent } from "../lib/preferences";
+import { ACTION_PROVIDER_LABELS, actionAgent, describeActionAgent, readPreferences, type ActionAgent } from "../lib/preferences";
 import { pullRequestTitleError, type PullRequestFieldValues } from "../lib/pullRequest";
 import { changedPaths, commitMessageFor, defaultBranchName, prControl, validBranchName, type PrItemId } from "../lib/changes";
 import { PullRequestFields } from "./PullRequestFields";
@@ -323,13 +323,13 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   }, [confirming, branch, selectedPath, base, settings.remote, run.goal]);
 
   /**
-   * Opens Claude in this workspace to create the PR, in the panel's terminal. The repository's PR
+   * Opens the Create PR agent (Settings → Actions) in this workspace to create the PR, in the panel's terminal. The repository's PR
    * preferences are its instructions: it commits pending edits, pushes, and writes the title and
    * description following them. Refresh reads the PR once it is open.
    */
   const createPrWithAgent = async (startOn: string | null = null) => {
     if (creatingPr) {
-      setError("Claude is already creating this PR. Close its terminal to start over.");
+      setError("This PR is already being created. Close its terminal to start over.");
       return;
     }
     setError(null);
@@ -347,18 +347,11 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
             .join("\n\n")
         : "";
       const preferences = [task, settings.prPreferences.trim()].filter(Boolean).join("\n\n") || null;
-      await ipc.startAgentTask(
-        sessionId,
-        selectedPath,
-        "create-pr",
-        base,
-        preferences,
-        settings.remote,
-        actionAgent("createPr"),
-      );
+      const agent = actionAgent("createPr");
+      await ipc.startAgentTask(sessionId, selectedPath, "create-pr", base, preferences, settings.remote, agent);
       setConfirming(false);
       setWorktreesVersion((current) => current + 1);
-      setReview({ sessionId, label: "Create PR · claude" });
+      setReview({ sessionId, label: `Create PR · ${ACTION_PROVIDER_LABELS[agent.agent]}` });
       setReviewHidden(false);
     } catch (reason) {
       setError(String(reason));
@@ -366,7 +359,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
   };
 
   const onPrItem = (id: PrItemId) => {
-    // Creating a PR from a branch is Claude's job, guided by the repository's PR preferences. Work on
+    // Creating a PR from a branch is the Create PR agent's job, guided by the repository's PR preferences. Work on
     // the base branch first needs a branch of its own, which the form asks for.
     if (id === "create" || id === "commit-and-create") void createPrWithAgent();
     else if (id === "merge") void mergePr();
@@ -390,8 +383,9 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
     setError(null);
     try {
       const handoffs = handoffSummary(transcript, nameOf);
-      await ipc.startReview(sessionId, selectedPath, settings.baseRef, options.agent, reviewContextFor(options, run.goal, handoffs, settings.reviewPreferences), actionAgent("review"));
-      setReview({ sessionId, label: `Review · ${options.agent}` });
+      const reviewer = actionAgent("review");
+      await ipc.startReview(sessionId, selectedPath, settings.baseRef, reviewContextFor(options, run.goal, handoffs, settings.reviewPreferences), reviewer);
+      setReview({ sessionId, label: `Review · ${ACTION_PROVIDER_LABELS[reviewer.agent]}` });
       setReviewHidden(false);
       setReviewOpen(false);
     } catch (reason) {
@@ -530,6 +524,7 @@ export function ChangesPanel({ run, initialPath = null, transcript, nameOf, onCl
       {reviewOpen ? (
         <ReviewDrawer
           options={options}
+          reviewer={readPreferences().actions.review}
           onChange={updateOptions}
           canStart={canStartReview(options) && !busy}
           onStart={() => void startReview()}
@@ -729,11 +724,14 @@ function PrButton({ onClick, disabled, children }: { onClick: () => void; disabl
 /** The review's context, chosen once and remembered for the repository. */
 export function ReviewDrawer({
   options,
+  reviewer,
   onChange,
   canStart,
   onStart,
 }: {
   options: ReviewOptions;
+  /** The global reviewer from Settings → Actions. */
+  reviewer: ActionAgent;
   onChange: (patch: Partial<ReviewOptions>) => void;
   canStart: boolean;
   onStart: () => void;
@@ -748,17 +746,13 @@ export function ReviewDrawer({
         <Check label="Run handoffs" checked={options.includeHandoffs} onChange={(value) => onChange({ includeHandoffs: value })} />
       </div>
       <div className="grid gap-3 md:grid-cols-2">
-        <label className="space-y-1 text-[11px] text-zinc-400">
+        <div className="space-y-1 text-[11px] text-zinc-400">
           Reviewer
-          <select
-            value={options.agent}
-            onChange={(event) => onChange({ agent: event.target.value === "codex" ? "codex" : "claude" })}
-            className="block w-full rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
-          >
-            <option value="claude">Claude</option>
-            <option value="codex">Codex</option>
-          </select>
-        </label>
+          <div className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-xs text-zinc-200">
+            {describeActionAgent(reviewer)}
+          </div>
+          <span className="block text-zinc-500">The same in every repository. Change it in Settings → Actions.</span>
+        </div>
         <label className="space-y-1 text-[11px] text-zinc-400">
           Verify with
           <input
