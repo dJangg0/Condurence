@@ -574,6 +574,13 @@ pub struct RunContext {
     /// Failed or blocked attempts in a row on each edge, across every task id. A new task id starts a
     /// fresh task budget, so this is what stops a retry that only renames the work. A pass resets it.
     edge_failures: DashMap<String, u32>,
+    /// The agent setup (provider, model, effort) the last counted failure on each edge and each task
+    /// stream ran with. When the user saves a different setup for the node, those failures say nothing
+    /// about the next attempt, so the route block and the task's stall are cleared.
+    failed_setups: DashMap<String, String>,
+    /// OpenCode models that refused the effort level they were given ("Variant unavailable"). For the rest
+    /// of the run they are launched with the model's default effort.
+    variant_refused: DashMap<String, ()>,
     /// The plan the root wrote. Empty until it plans, and then named tasks must come from it.
     plan: Mutex<Vec<PlannedTask>>,
     /// Delegated instances running right now, and the worktree each one works in.
@@ -627,6 +634,8 @@ impl RunContext {
             instances: DashMap::new(),
             tasks: DashMap::new(),
             edge_failures: DashMap::new(),
+            failed_setups: DashMap::new(),
+            variant_refused: DashMap::new(),
             plan: Mutex::new(Vec::new()),
             active: DashMap::new(),
             integration: tokio::sync::Mutex::new(None),
@@ -649,6 +658,32 @@ impl RunContext {
                 notice.value()
             )
         })
+    }
+
+    /// Clears the failures that ran on an agent setup other than `setup`: the route's count of failures
+    /// in a row, and the task's stall and spent budget. The user changed the node's model or effort since,
+    /// so those failures do not predict the next attempt. An accepted task stays accepted. Returns
+    /// whether anything was cleared.
+    fn clear_failures_of_other_setups(&self, edge: &str, stream_name: &str, setup: &str) -> bool {
+        let mut cleared = false;
+        if self.failed_setups.get(edge).is_some_and(|failed| failed.as_str() != setup) {
+            self.failed_setups.remove(edge);
+            self.edge_failures.remove(edge);
+            cleared = true;
+        }
+        if self.failed_setups.get(stream_name).is_some_and(|failed| failed.as_str() != setup) {
+            self.failed_setups.remove(stream_name);
+            if let Some(mut stream) = self.tasks.get_mut(stream_name) {
+                if stream.phase != TaskPhase::Accepted {
+                    stream.phase = TaskPhase::Open;
+                    stream.attempts = 0;
+                    stream.last_signature = None;
+                    stream.last_failure = None;
+                }
+            }
+            cleared = true;
+        }
+        cleared
     }
 
     /// The running instance that a new agent in `worktree` would collide with, if any. Callers
@@ -852,6 +887,12 @@ struct AttemptInfo<'a> {
     attempt: u32,
     remaining: u32,
     prompt: &'a str,
+    /// The agent setup this attempt ran with, from [`agent_setup`].
+    setup: &'a str,
+    /// The model the agent was launched on, as the node names it.
+    model: &'a str,
+    /// Whether the agent was launched on OpenCode with an effort level, the only case that can be refused as a variant.
+    opencode_effort: bool,
 }
 
 /// How an attempt ended, with what its journal entry and its result to the caller need.
@@ -880,6 +921,8 @@ struct Launched {
     /// An agent that may not change what it works on: its access, and its worktree as it was before it
     /// started, to check it was left alone.
     access_snapshot: Option<(AccessLevel, String)>,
+    /// The worktree's commit before the agent started, so its diff still shows work it committed itself.
+    base: Option<String>,
 }
 
 pub struct Router {
@@ -1093,13 +1136,26 @@ impl Router {
                     target_id
                 ))
             })?;
-        let target = run
+        let mut target = run
             .graph
             .nodes
             .iter()
             .find(|n| n.id == target_id)
             .cloned()
             .ok_or_else(|| AppError::msg(format!("node '{target_id}' does not exist")))?;
+        // The topology is the run's own, fixed when it started, but the agent behind a node is whatever
+        // the user last saved: a model or effort changed mid-run applies to the next attempt.
+        if let Some(saved) = saved_agent_setup(&run.repo_root, target_id) {
+            target.data.provider = saved.provider;
+            target.data.model = saved.model;
+            target.data.effort = saved.effort;
+        }
+        if target.data.provider == crate::graph::AgentProvider::Opencode
+            && run.variant_refused.contains_key(target.data.model.trim())
+        {
+            target.data.effort.clear();
+        }
+        let setup = agent_setup(&target);
 
         check_hop(&parent.chain, &parent.node_id, target_id, relation)?;
         let task_id = task_id_arg(args)?;
@@ -1124,6 +1180,14 @@ impl Router {
         // An isolated agent has its own worktree, so it never collides with anything.
         // A verifying agent installs and builds, so it does not share a worktree with a writer.
         let writes = target.data.access != AccessLevel::ReadOnly;
+        if run.clear_failures_of_other_setups(&edge.id, &stream_name, &setup) {
+            self.log(
+                Some(run.as_ref()),
+                Some(target_id),
+                "task",
+                merged(task_base.clone(), json!({ "state": "reopened", "reason": "the node's agent setup changed", "setup": setup })),
+            );
+        }
         let admission = match run.limit_refusal(target.data.provider) {
             Some(reason) => Err(AppError::msg(reason)),
             None => run.admit(Admission {
@@ -1190,6 +1254,9 @@ impl Router {
             attempt,
             remaining,
             prompt: &prompt,
+            setup: &setup,
+            model: target.data.model.trim(),
+            opencode_effort: target.data.provider == crate::graph::AgentProvider::Opencode && !target.data.effort.trim().is_empty(),
         };
 
         if edge.data.requires_approval {
@@ -1234,7 +1301,7 @@ impl Router {
                 ));
             }
         };
-        let Launched { instance, session, worktree, report_rx, result_file, session_files, access_snapshot } = launched;
+        let Launched { instance, session, worktree, report_rx, result_file, session_files, access_snapshot, base } = launched;
         self.set_status(run, target_id, NodeStatus::Running, None, Some(session.id.clone()));
         run.instance_started(target_id);
 
@@ -1256,7 +1323,7 @@ impl Router {
         remove_session_files(&guard.files);
         let others_running = run.instance_ended(target_id) > 0;
         // The diff is taken before the gates run, so it shows the agent's work and nothing else.
-        let stat = diff_stat(&worktree).await;
+        let stat = diff_stat(&worktree, base.as_deref()).await;
         // A read-only agent must leave the worktree as it found it, and a verifying one must leave its tracked
         // files as it found them, whatever it reported. This is checked for every provider.
         let outcome = match access_snapshot {
@@ -1333,6 +1400,7 @@ impl Router {
         let target_id = target.id.as_str();
         let instance_id = format!("{target_id}.{instance_no}");
         let worktree = self.provision_worktree(run, parent, target).await?;
+        let base = head_commit(&worktree).await;
 
         let path: Vec<String> = parent
             .chain
@@ -1385,6 +1453,7 @@ impl Router {
                 result_file,
                 session_files,
                 access_snapshot,
+                base,
             }),
             Err(error) => {
                 run.instances.remove(&instance_id);
@@ -1411,18 +1480,35 @@ impl Router {
                 run.limited.insert(format!("{:?}", node.data.provider), notice.clone());
             }
         }
+        // An effort level the model does not offer is a setting, not a failure of the task: the agent never
+        // started. The attempt is given back, and the node is launched on the model's default effort from now on.
+        let refused_level = (limit.is_none() && info.opencode_effort && outcome.status != "completed").then(|| refused_variant(&outcome)).flatten();
+        if let Some(level) = &refused_level {
+            run.variant_refused.insert(info.model.to_string(), ());
+            if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
+                give_back_for_variant(&mut stream, &mut outcome, target_id, info.model, level);
+            }
+        }
+        let given_back = limit.is_some() || refused_level.is_some();
         // Settle the task. A pass closes a named task, and a failure that repeats the last one stalls it.
         let signature = if limit.is_some() { Some(resume::LIMIT_SIGNATURE.to_string()) } else { attempt_signature(&outcome, &gate_results) };
-        if limit.is_none() {
+        if !given_back {
             if let Some(mut stream) = run.tasks.get_mut(info.stream_name) {
                 settle_attempt(&mut stream, outcome.status == "completed", signature.as_deref());
                 stream.last_failure = failure_evidence(info.attempt, &outcome);
             }
-            let mut failures = run.edge_failures.entry(edge_of_stream(info.stream_name).to_string()).or_insert(0);
+            let edge = edge_of_stream(info.stream_name);
+            let mut failures = run.edge_failures.entry(edge.to_string()).or_insert(0);
             if outcome.status == "completed" {
                 *failures = 0;
+                drop(failures);
+                run.failed_setups.remove(edge);
+                run.failed_setups.remove(info.stream_name);
             } else {
                 *failures += 1;
+                drop(failures);
+                run.failed_setups.insert(edge.to_string(), info.setup.to_string());
+                run.failed_setups.insert(info.stream_name.to_string(), info.setup.to_string());
             }
         }
         let task_state = run
@@ -1587,15 +1673,31 @@ impl Router {
     /// a failed merge makes it a failure the caller can read and retry.
     async fn land_isolated_work(&self, run: &RunContext, outcome: Outcome, worktree: &Path, label: &str) -> (Outcome, Value) {
         match self.merge_into_integration(run, worktree, label).await {
-            Ok(MergeOutcome::Merged { branch, commit, into }) => (
-                outcome,
-                json!({
-                    "state": "merged",
-                    "branch": branch,
-                    "commit": commit,
-                    "into": into,
-                }),
-            ),
+            Ok(MergeOutcome::Merged { branch, commit, into }) => {
+                // The work is brought into the workspace the run was started from straight away, so it
+                // shows there while the run goes on, not only once its root exits. When it cannot be
+                // brought in now, it stays on the integration branch and the run's end tries again.
+                let landing = match self.land_run(run, &into).await {
+                    Ok(landed) => landed,
+                    Err(error) => json!({
+                        "state": "kept",
+                        "branch": into,
+                        "into": run.repo_root.to_string_lossy(),
+                        "reason": error.to_string(),
+                    }),
+                };
+                self.log(Some(run), None, "landing", merged(json!({ "task": label }), landing.clone()));
+                (
+                    outcome,
+                    json!({
+                        "state": "merged",
+                        "branch": branch,
+                        "commit": commit,
+                        "into": into,
+                        "landing": landing,
+                    }),
+                )
+            }
             Ok(MergeOutcome::NothingToMerge) => (outcome, json!({ "state": "nothing-to-merge" })),
             Ok(MergeOutcome::Conflict { branch, files }) => {
                 let places = if files.is_empty() {
@@ -2203,39 +2305,11 @@ impl Router {
         }
     }
 
-    /// Merges the run's integration branch into the workspace the run was started from. Nothing is
-    /// changed when there is nothing to land. A merge that conflicts is aborted, so the workspace is
-    /// never left half-merged, and the error names the branch that keeps the work.
+    /// Merges the run's integration branch into the workspace the run was started from. It runs after
+    /// each accepted isolated task and again when the run ends.
     async fn land_run(&self, run: &RunContext, branch: &str) -> AppResult<Value> {
-        let workspace = run.repo_root.as_path();
-        let range = format!("HEAD..{branch}");
-        let ahead = cmd::run(workspace, &["rev-list", "--count", range.as_str()]).await?;
-        if ahead.trim() == "0" {
-            return Ok(json!({ "state": "nothing-to-land", "branch": branch }));
-        }
         let _serial = run.merge_lock.lock().await;
-        let message = format!("Merge the run's work ({branch})");
-        let merge = cmd::raw(workspace, &["merge", "--no-ff", "--no-edit", "-m", message.as_str(), branch]).await?;
-        if merge.status.success() {
-            let commit = cmd::run(workspace, &["rev-parse", "HEAD"]).await?.trim().to_string();
-            return Ok(json!({ "state": "landed", "branch": branch, "commit": commit }));
-        }
-        let conflicted = cmd::run(workspace, &["diff", "--name-only", "--diff-filter=U"])
-            .await
-            .unwrap_or_default();
-        let in_progress = cmd::raw(workspace, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])
-            .await
-            .is_ok_and(|output| output.status.success());
-        if in_progress {
-            let _ = cmd::raw(workspace, &["merge", "--abort"]).await;
-        }
-        let stderr = String::from_utf8_lossy(&merge.stderr);
-        let reason = if !conflicted.trim().is_empty() {
-            format!("it conflicts in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
-        } else {
-            stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("git refused the merge").to_string()
-        };
-        crate::error::bail!("the run's work could not be merged into this workspace because {reason}. It is kept on branch '{branch}'.")
+        land_branch(&run.repo_root, branch).await
     }
 
     pub fn resolve_approval(&self, run_id: &str, edge_id: &str, approved: bool) -> AppResult<()> {
@@ -2478,6 +2552,46 @@ fn give_back_for_limit(stream: &mut TaskStream, outcome: &mut Outcome, notice: &
         "The provider's usage limit was reached: \"{notice}\". This is not a failure of the task, and its attempt was not counted. Do not retry or re-plan it now. Tell the user the limit was reached and when it resets, say what is already delivered, and stop.\n\n{}",
         outcome.summary
     );
+}
+
+/// An effort level the model refused is the node's setting, not the task's failure: the attempt is given
+/// back uncounted, and the caller is told the next attempt runs on the model's default effort.
+fn give_back_for_variant(stream: &mut TaskStream, outcome: &mut Outcome, node: &str, model: &str, level: &str) {
+    stream.attempts = stream.attempts.saturating_sub(1);
+    stream.last_failure = None;
+    outcome.summary = format!(
+        "The agent never started: OpenCode has no '{level}' effort for {model}. This is a setting of the '{node}' node, not a failure of the task, and its attempt was not counted. For the rest of this run '{node}' is launched on {model} with the model's default effort, so delegate this task again once, under the same task_id. Tell the user to clear the node's effort, or pick a level the model offers, and save.\n\n{}",
+        outcome.summary
+    );
+}
+
+/// The effort level named by OpenCode's refusal of a model variant, such as
+/// "Variant unavailable for opencode/deepseek-v4.1-flash-free: xhigh". The agent never started.
+fn refused_variant(outcome: &Outcome) -> Option<String> {
+    const MARK: &str = "variant unavailable for ";
+    let text = format!("{}\n{}", outcome.summary, outcome.headline);
+    text.lines().find_map(|line| {
+        let lower = line.to_lowercase();
+        let at = lower.find(MARK)?;
+        let rest = &line[at + MARK.len()..];
+        let (_, level) = rest.rsplit_once(':')?;
+        let level = level.trim().trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        (!level.is_empty()).then(|| level.to_string())
+    })
+}
+
+/// The agent behind a node as the user saved it in `graph.json`: provider, model and effort. `None` when
+/// the topology was never saved, or the node is not in it.
+fn saved_agent_setup(repo_root: &Path, node_id: &str) -> Option<crate::graph::AgentNodeData> {
+    if !repo_root.join(crate::graph::GRAPH_RELATIVE_PATH).is_file() {
+        return None;
+    }
+    crate::graph::load(repo_root).ok()?.nodes.into_iter().find(|node| node.id == node_id).map(|node| node.data)
+}
+
+/// What decides how a node's agent is launched, as one comparable string.
+fn agent_setup(node: &GraphNode) -> String {
+    format!("{:?} {} {}", node.data.provider, node.data.model.trim(), node.data.effort.trim())
 }
 
 /// The line in a failed attempt's output where the provider says its usage limit was reached, such as
@@ -2824,13 +2938,58 @@ fn relation_label(relation: RelationType) -> &'static str {
     }
 }
 
-async fn diff_stat(worktree: &Path) -> String {
-    let has_head = cmd::raw(worktree, &["rev-parse", "--verify", "-q", "HEAD"])
+/// Merges `branch` into the workspace checked out at `workspace`: a fast-forward when the workspace
+/// has no commits of its own since, a merge commit otherwise. Nothing is changed when there is nothing
+/// to land. A merge git refuses or that conflicts is aborted, so the workspace is never left
+/// half-merged, and the error names the branch that keeps the work.
+async fn land_branch(workspace: &Path, branch: &str) -> AppResult<Value> {
+    let range = format!("HEAD..{branch}");
+    let ahead = cmd::run(workspace, &["rev-list", "--count", range.as_str()]).await?;
+    if ahead.trim() == "0" {
+        return Ok(json!({ "state": "nothing-to-land", "branch": branch }));
+    }
+    let message = format!("Merge the run's work ({branch})");
+    let merge = cmd::raw(workspace, &["merge", "--no-edit", "-m", message.as_str(), branch]).await?;
+    if merge.status.success() {
+        let commit = cmd::run(workspace, &["rev-parse", "HEAD"]).await?.trim().to_string();
+        return Ok(json!({ "state": "landed", "branch": branch, "commit": commit }));
+    }
+    let conflicted = cmd::run(workspace, &["diff", "--name-only", "--diff-filter=U"])
         .await
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    let base = if has_head { "HEAD" } else { EMPTY_TREE };
-    cmd::run(worktree, &["diff", "--stat", base])
+        .unwrap_or_default();
+    let in_progress = cmd::raw(workspace, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .await
+        .is_ok_and(|output| output.status.success());
+    if in_progress {
+        let _ = cmd::raw(workspace, &["merge", "--abort"]).await;
+    }
+    let stderr = String::from_utf8_lossy(&merge.stderr);
+    let reason = if !conflicted.trim().is_empty() {
+        format!("it conflicts in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
+    } else {
+        stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("git refused the merge").to_string()
+    };
+    crate::error::bail!("the run's work could not be merged into this workspace because {reason}. It is kept on branch '{branch}'.")
+}
+
+/// The worktree's current commit, or `None` when it has none yet.
+async fn head_commit(worktree: &Path) -> Option<String> {
+    cmd::run(worktree, &["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .ok()
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+/// What the agent changed since `base`, the commit its worktree was on when it started: what it
+/// committed and what it left uncommitted. Agents often commit their own work, and a diff against the
+/// current HEAD alone would then show nothing.
+async fn diff_stat(worktree: &Path, base: Option<&str>) -> String {
+    let base = match base {
+        Some(base) => base.to_string(),
+        None => head_commit(worktree).await.unwrap_or_else(|| EMPTY_TREE.to_string()),
+    };
+    cmd::run(worktree, &["diff", "--stat", base.as_str()])
         .await
         .unwrap_or_default()
         .trim()
@@ -3331,6 +3490,80 @@ mod tests {
         assert_eq!(run.admit_attempt("e1#again", Some("again"), "again", 3, true).unwrap(), 1);
     }
 
+    #[test]
+    fn saving_a_new_model_or_effort_clears_the_route_block_and_the_stall_it_caused() {
+        let run = test_run();
+        let old = "Opencode opencode/deepseek-v4.1-flash-free xhigh";
+        let new = "Opencode opencode/nemotron-3.5-lightning-free ";
+        let mut stalled = TaskStream::new(true);
+        stalled.attempts = 2;
+        stalled.phase = TaskPhase::Stalled;
+        stalled.last_failure = Some("Variant unavailable".into());
+        run.tasks.insert("e1#build".into(), stalled);
+        run.edge_failures.insert("e1".into(), 3);
+        run.failed_setups.insert("e1".into(), old.into());
+        run.failed_setups.insert("e1#build".into(), old.into());
+
+        // The same setup again changes nothing: the block stands.
+        assert!(!run.clear_failures_of_other_setups("e1", "e1#build", old));
+        let refused = run.admit_attempt("e1#other", Some("other"), "other", 3, true).unwrap_err().to_string();
+        assert!(refused.contains("3 failed or blocked attempts in a row"), "{refused}");
+
+        // A saved change of model or effort lifts both.
+        assert!(run.clear_failures_of_other_setups("e1", "e1#build", new));
+        assert_eq!(run.admit_attempt("e1#build", Some("build"), "build", 3, true).unwrap(), 1, "the stalled task runs again with a fresh budget");
+        assert!(run.tasks.get("e1#build").unwrap().last_failure.is_none(), "the old setup's failure is not passed on");
+        assert!(!run.clear_failures_of_other_setups("e1", "e1#build", new), "nothing is left to clear");
+    }
+
+    #[test]
+    fn an_accepted_task_stays_accepted_when_the_setup_changes() {
+        let run = test_run();
+        let mut accepted = TaskStream::new(true);
+        accepted.phase = TaskPhase::Accepted;
+        run.tasks.insert("e1#done".into(), accepted);
+        run.failed_setups.insert("e1#done".into(), "Claude a high".into());
+        run.clear_failures_of_other_setups("e1", "e1#done", "Claude b high");
+        assert_eq!(run.tasks.get("e1#done").unwrap().phase, TaskPhase::Accepted);
+    }
+
+    #[test]
+    fn opencodes_refusal_of_an_effort_level_is_recognised() {
+        let outcome = |summary: &str| Outcome {
+            status: "failed".into(),
+            exit_code: Some(1),
+            summary: summary.into(),
+            headline: String::new(),
+            detail: ReportDetail::default(),
+        };
+        let refused = outcome("Error: Variant unavailable for opencode/deepseek-v4.1-flash-free: xhigh");
+        assert_eq!(refused_variant(&refused).as_deref(), Some("xhigh"));
+        assert_eq!(refused_variant(&outcome("npm run build failed: exit 2")), None);
+
+        let mut stream = TaskStream::new(true);
+        stream.attempts = 1;
+        let mut given = outcome("Variant unavailable for m: xhigh");
+        give_back_for_variant(&mut stream, &mut given, "senior-dev", "opencode/deepseek-v4.1-flash-free", "xhigh");
+        assert_eq!(stream.attempts, 0, "the attempt is not counted");
+        assert!(given.summary.contains("not a failure of the task"), "{}", given.summary);
+    }
+
+    #[test]
+    fn a_node_runs_on_the_model_and_effort_last_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(saved_agent_setup(dir.path(), "senior-dev").is_none(), "nothing saved yet");
+        let mut graph = crate::graph::default_graph();
+        let node = graph.nodes.iter_mut().find(|node| node.id == "senior-dev").unwrap();
+        node.data.provider = crate::graph::AgentProvider::Opencode;
+        node.data.model = "opencode/nemotron-3.5-lightning-free".into();
+        node.data.effort = String::new();
+        crate::graph::save(dir.path(), &graph).unwrap();
+        let saved = saved_agent_setup(dir.path(), "senior-dev").unwrap();
+        assert_eq!(saved.model, "opencode/nemotron-3.5-lightning-free");
+        assert_eq!(saved.effort, "");
+        assert!(saved_agent_setup(dir.path(), "nobody").is_none());
+    }
+
     fn test_run() -> Arc<RunContext> {
         Arc::new(RunContext::new(
             "run-worktrees".into(),
@@ -3462,6 +3695,113 @@ mod tests {
         });
         assert!(isolated.is_ok(), "an isolated agent has its own worktree");
         drop(writer);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn head_of(dir: &Path, rev: &str) -> String {
+        let out = std::process::Command::new("git").current_dir(dir).args(["rev-parse", rev]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_diff_stat_shows_work_the_agent_committed_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("app.css"), "a {}\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        let base = head_commit(dir.path()).await;
+
+        std::fs::write(dir.path().join("app.css"), "a { color: red }\n").unwrap();
+        git_in(dir.path(), &["commit", "-q", "-am", "agent work"]);
+        std::fs::write(dir.path().join("extra.css"), "b {}\n").unwrap();
+        git_in(dir.path(), &["add", "extra.css"]);
+
+        let stat = diff_stat(dir.path(), base.as_deref()).await;
+        assert!(stat.contains("app.css"), "the committed change shows: {stat}");
+        assert!(stat.contains("extra.css"), "the uncommitted change shows: {stat}");
+    }
+
+    #[tokio::test]
+    async fn accepted_work_lands_in_the_workspace_as_a_fast_forward_when_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+        // The run's integration branch, with an accepted task merged onto it.
+        git_in(repo, &["branch", "integration"]);
+        git_in(repo, &["checkout", "-q", "-b", "agent"]);
+        std::fs::write(repo.join("styles.css"), "body {}\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "agent work"]);
+        git_in(repo, &["checkout", "-q", "integration"]);
+        git_in(repo, &["merge", "-q", "--no-ff", "--no-edit", "agent"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        // The user has an uncommitted edit elsewhere, which landing leaves alone.
+        std::fs::write(repo.join("README.md"), "# demo, edited\n").unwrap();
+
+        let landed = land_branch(repo, "integration").await.unwrap();
+        assert_eq!(landed["state"], "landed");
+        assert_eq!(head_of(repo, "HEAD"), head_of(repo, "integration"), "a fast-forward adds no merge commit");
+        assert!(repo.join("styles.css").exists(), "the work is in the workspace");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "# demo, edited\n");
+
+        let again = land_branch(repo, "integration").await.unwrap();
+        assert_eq!(again["state"], "nothing-to-land", "landing again at the run's end changes nothing");
+    }
+
+    #[tokio::test]
+    async fn work_that_conflicts_with_the_workspace_is_kept_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("app.css"), "a {}\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+        git_in(repo, &["checkout", "-q", "-b", "integration"]);
+        std::fs::write(repo.join("app.css"), "a { color: red }\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "agent"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("app.css"), "a { color: blue }\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "user"]);
+        let before = head_of(repo, "HEAD");
+
+        let error = land_branch(repo, "integration").await.unwrap_err().to_string();
+        assert!(error.contains("app.css") && error.contains("integration"), "{error}");
+        assert_eq!(head_of(repo, "HEAD"), before, "the workspace is unchanged");
+        assert_eq!(std::fs::read_to_string(repo.join("app.css")).unwrap(), "a { color: blue }\n", "no half-merge is left");
+    }
+
+    #[tokio::test]
+    async fn work_overlapping_an_uncommitted_edit_is_kept_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("app.css"), "a {}\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+        git_in(repo, &["checkout", "-q", "-b", "integration"]);
+        std::fs::write(repo.join("app.css"), "a { color: red }\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "agent"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("app.css"), "a { color: blue }\n").unwrap();
+        let before = head_of(repo, "HEAD");
+
+        let error = land_branch(repo, "integration").await.unwrap_err().to_string();
+        assert!(error.contains("integration"), "{error}");
+        assert_eq!(head_of(repo, "HEAD"), before);
+        assert_eq!(std::fs::read_to_string(repo.join("app.css")).unwrap(), "a { color: blue }\n", "the user's edit is untouched");
     }
 
     #[tokio::test]
