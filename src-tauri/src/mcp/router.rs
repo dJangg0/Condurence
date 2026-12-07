@@ -34,7 +34,7 @@ use super::resume::{self, Recovered};
 use crate::env::resolver;
 use crate::error::{AppError, AppResult};
 use crate::gates::{self, Gate, GateResult};
-use crate::git::{cmd, diff_engine::EMPTY_TREE, locks::RepoLocks};
+use crate::git::{cmd, diff_engine::EMPTY_TREE, locks::RepoLocks, worktree};
 use crate::graph::{AccessLevel, GraphNode, NodeStatus, OrchestrationGraph, RelationType, WorktreeMode};
 use crate::pty::{PtyManager, PtySession, SpawnSpec};
 use crate::runtime::{events::EventSink, now_ms, state_db::StateDb};
@@ -584,6 +584,9 @@ pub struct RunContext {
     /// Where the integration branch starts, when a resumed run continues the work an earlier run
     /// accepted. Without it the branch starts from the repository's HEAD.
     integration_base: Option<String>,
+    /// For a resumed run: the earlier run, and the integration branch its accepted work is on. Once
+    /// this run lands that work, the earlier run's leftovers are removed with its own.
+    resumed_from: Option<(String, Option<String>)>,
     /// Serializes merges into the integration worktree.
     merge_lock: tokio::sync::Mutex<()>,
     /// Held while an attempt is admitted: the worktree check, the budget and the reservation of a
@@ -628,6 +631,7 @@ impl RunContext {
             active: DashMap::new(),
             integration: tokio::sync::Mutex::new(None),
             integration_base: None,
+            resumed_from: None,
             merge_lock: tokio::sync::Mutex::new(()),
             claims: Mutex::new(()),
             instance_counters: DashMap::new(),
@@ -1536,8 +1540,9 @@ impl Router {
         self.set_status(info.run, info.target_id, NodeStatus::Idle, None, None);
     }
 
-    /// Shared nodes reuse the caller's worktree so edits are visible live. Isolated nodes
-    /// get a child worktree branched from the caller's last commit.
+    /// Shared nodes reuse the caller's worktree so edits are visible live. Isolated nodes get a
+    /// helper worktree inside the run's own folder, branched from the integration tip. It is not a
+    /// workspace of its own, and it is removed when the run ends.
     async fn provision_worktree(&self, run: &RunContext, parent: &Instance, target: &GraphNode) -> AppResult<PathBuf> {
         match target.data.worktree_mode {
             WorktreeMode::Shared => Ok(parent.worktree.clone()),
@@ -1549,7 +1554,7 @@ impl Router {
                     .ok()
                     .map(|sha| sha.trim().to_string());
                 let seed = Uuid::new_v4().as_u128() as u64;
-                let info = workspaces::create_champion_worktree(&self.locks, &run.repo_root, seed, head.as_deref()).await?;
+                let info = workspaces::create_run_worktree(&self.locks, &run.repo_root, &run.run_id, seed, head.as_deref()).await?;
                 Ok(PathBuf::from(info.path))
             }
         }
@@ -1571,7 +1576,7 @@ impl Router {
                 .map(|sha| sha.trim().to_string()),
         };
         let seed = Uuid::new_v4().as_u128() as u64;
-        let info = workspaces::create_champion_worktree(&self.locks, &run.repo_root, seed, head.as_deref()).await?;
+        let info = workspaces::create_run_worktree(&self.locks, &run.repo_root, &run.run_id, seed, head.as_deref()).await?;
         let branch = info.branch.ok_or_else(|| AppError::msg("the integration workspace has no branch"))?;
         let integration = Integration { path: PathBuf::from(info.path), branch };
         *slot = Some(integration.clone());
@@ -2020,6 +2025,7 @@ impl Router {
         context.unattended = unattended;
         if let Some(resume) = &resume {
             context.restore(&resume.recovered, resume.integration_base.clone());
+            context.resumed_from = Some((resume.from_run.clone(), resume.recovered.integration_branch.clone()));
         }
         let run = Arc::new(context);
         std::fs::create_dir_all(&run.run_dir)?;
@@ -2097,10 +2103,17 @@ impl Router {
             // The root exiting ends the run, so it leaves the active set: its token stops
             // authorizing requests and a later stop cannot overwrite the outcome. A run that was
             // stopped has already been removed, and its recorded status is left alone.
-            router.workspaces.remove_if(&run.repo_root, |_, id| *id == run.run_id);
-            if router.runs.remove(&run.run_id).is_some() {
+            let finished = router.runs.remove(&run.run_id).is_some();
+            if finished {
                 let _ = router.db.finish_run(&run.run_id, "finished", now_ms());
             }
+            // The run's work lands in the workspace it was started from, and its helper workspaces go.
+            // A stopped run has already cleaned up and kept its branch for a resume.
+            if finished {
+                router.clean_up_run(&run, true).await;
+            }
+            // The workspace is released only now, so no new run starts in it while the work is landing.
+            router.workspaces.remove_if(&run.repo_root, |_, id| *id == run.run_id);
             // The run's MCP configs carry its bearer token and nothing can use them any more.
             let _ = std::fs::remove_dir_all(&run.run_dir);
         });
@@ -2134,7 +2147,95 @@ impl Router {
         }
         self.db.finish_run(run_id, "stopped", now_ms())?;
         let _ = std::fs::remove_dir_all(&run.run_dir);
+        // A stopped run can be resumed, so its integration branch stays for the resume to start from.
+        // Its helper workspaces go.
+        self.clean_up_run(&run, false).await;
         Ok(())
+    }
+
+    /// Ends a run's use of git. With `land`, the run's integration branch is merged into the
+    /// workspace the run was started from, so the work its isolated agents delivered ends up there.
+    /// Then the run's helper workspaces are removed, folders and branches. The integration branch is
+    /// kept when it was not landed (a stop, or a merge that could not be made), so nothing accepted is
+    /// lost, and the journal says where it is.
+    async fn clean_up_run(&self, run: &RunContext, land: bool) {
+        let integration = run.integration.lock().await.clone();
+        let mut keep = integration.as_ref().map(|integration| integration.branch.clone());
+        if land {
+            match &integration {
+                Some(integration) => match self.land_run(run, &integration.branch).await {
+                    Ok(landed) => {
+                        keep = None;
+                        self.log(Some(run), None, "landing", landed);
+                    }
+                    Err(error) => self.log(
+                        Some(run),
+                        None,
+                        "landing",
+                        json!({
+                            "state": "kept",
+                            "branch": integration.branch,
+                            "into": run.repo_root.to_string_lossy(),
+                            "reason": error.to_string(),
+                        }),
+                    ),
+                },
+                None => keep = None,
+            }
+        }
+        if let Err(error) = workspaces::remove_run_worktrees(&self.locks, &run.repo_root, &run.run_id, keep.as_deref()).await {
+            eprintln!("could not remove the helper workspaces of run {}: {error}", run.run_id);
+        }
+        // A resumed run carried the earlier run's work. Once it is landed, the earlier run's leftovers go too.
+        if land && keep.is_none() {
+            if let Some((earlier, branch)) = &run.resumed_from {
+                let _ = workspaces::remove_run_worktrees(&self.locks, &run.repo_root, earlier, None).await;
+                if let Some(branch) = branch.as_deref().filter(|branch| worktree::is_valid_branch(branch)) {
+                    let landed = cmd::raw(&run.repo_root, &["merge-base", "--is-ancestor", branch, "HEAD"])
+                        .await
+                        .is_ok_and(|output| output.status.success());
+                    if landed {
+                        // Refused by git when a workspace still has it checked out, which keeps that workspace whole.
+                        let _ = cmd::raw(&run.repo_root, &["branch", "-D", branch]).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merges the run's integration branch into the workspace the run was started from. Nothing is
+    /// changed when there is nothing to land. A merge that conflicts is aborted, so the workspace is
+    /// never left half-merged, and the error names the branch that keeps the work.
+    async fn land_run(&self, run: &RunContext, branch: &str) -> AppResult<Value> {
+        let workspace = run.repo_root.as_path();
+        let range = format!("HEAD..{branch}");
+        let ahead = cmd::run(workspace, &["rev-list", "--count", range.as_str()]).await?;
+        if ahead.trim() == "0" {
+            return Ok(json!({ "state": "nothing-to-land", "branch": branch }));
+        }
+        let _serial = run.merge_lock.lock().await;
+        let message = format!("Merge the run's work ({branch})");
+        let merge = cmd::raw(workspace, &["merge", "--no-ff", "--no-edit", "-m", message.as_str(), branch]).await?;
+        if merge.status.success() {
+            let commit = cmd::run(workspace, &["rev-parse", "HEAD"]).await?.trim().to_string();
+            return Ok(json!({ "state": "landed", "branch": branch, "commit": commit }));
+        }
+        let conflicted = cmd::run(workspace, &["diff", "--name-only", "--diff-filter=U"])
+            .await
+            .unwrap_or_default();
+        let in_progress = cmd::raw(workspace, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+            .await
+            .is_ok_and(|output| output.status.success());
+        if in_progress {
+            let _ = cmd::raw(workspace, &["merge", "--abort"]).await;
+        }
+        let stderr = String::from_utf8_lossy(&merge.stderr);
+        let reason = if !conflicted.trim().is_empty() {
+            format!("it conflicts in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
+        } else {
+            stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("git refused the merge").to_string()
+        };
+        crate::error::bail!("the run's work could not be merged into this workspace because {reason}. It is kept on branch '{branch}'.")
     }
 
     pub fn resolve_approval(&self, run_id: &str, edge_id: &str, approved: bool) -> AppResult<()> {
