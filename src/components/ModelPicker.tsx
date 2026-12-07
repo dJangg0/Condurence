@@ -12,6 +12,11 @@ const CUSTOM_VALUE = "__custom__";
 // Model lists change rarely, so each provider is fetched once per session.
 const cache = new Map<AgentProvider, Promise<ModelOption[]>>();
 
+/** Drops a provider's cached list, so the next picker fetches it again (after a sign-in change). */
+export function forgetModels(provider: AgentProvider) {
+  cache.delete(provider);
+}
+
 function loadModels(provider: AgentProvider): Promise<ModelOption[]> {
   let pending = cache.get(provider);
   if (!pending) {

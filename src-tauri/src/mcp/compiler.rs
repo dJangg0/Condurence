@@ -693,20 +693,34 @@ pub fn invocation_full(
             }
             // The orchestrator's own tools are pre-approved, so a Gemini orchestrator does not stop to ask before
             // each delegation. `mcp(<server>/<tool>)` is the form agy itself saves a grant in.
+            let mut session_settings = serde_json::Map::new();
             if !grants.orchestrator_tools.is_empty() {
                 let allow: Vec<String> = grants.orchestrator_tools.iter().map(|tool| format!("mcp({SERVER_KEY}/{tool})")).collect();
+                session_settings.insert("permissions".into(), json!({ "allow": allow }));
+            }
+            // A Gemini API key saved in Settings puts the session on the Gemini API instead of the
+            // Google sign-in. The key itself goes in the environment, never in a file.
+            let api_env = crate::auth::gemini_key::agy_env();
+            if !api_env.is_empty() {
+                if let Value::Object(api) = crate::auth::gemini_key::api_settings() {
+                    session_settings.extend(api);
+                }
+            }
+            if !session_settings.is_empty() {
                 let settings = run_dir.join(format!("{stem}-settings.json"));
-                std::fs::write(&settings, serde_json::to_string_pretty(&json!({ "permissions": { "allow": allow } }))?)?;
+                std::fs::write(&settings, serde_json::to_string_pretty(&Value::Object(session_settings))?)?;
                 args.extend(["--settings".into(), settings.to_string_lossy().into_owned()]);
                 agy_cleanup.push(settings);
             }
             // agy has no trust flag: workspace trust is asked once, on first launch.
             push_model(&mut args, model, "--model");
-            push_agy_effort(&mut args, effort);
+            push_agy_effort(&mut args, model, effort);
+            let mut env = home_env(&home);
+            env.extend(api_env);
             Ok(Invocation {
                 program: provider.binary().into(),
                 args,
-                env: home_env(&home),
+                env,
                 result_file: None,
                 cleanup: agy_cleanup,
             })
@@ -882,7 +896,7 @@ fn link_into(source: &Path, link: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn push_model(args: &mut Vec<String>, model: &str, flag: &str) {
+pub(crate) fn push_model(args: &mut Vec<String>, model: &str, flag: &str) {
     let model = model.trim();
     if !model.is_empty() {
         args.push(flag.into());
@@ -891,15 +905,23 @@ fn push_model(args: &mut Vec<String>, model: &str, flag: &str) {
 }
 
 /// Reasoning effort for `agy`. Only the levels its `--effort` flag accepts are passed;
-/// anything else falls back to the CLI's default rather than failing the launch.
-fn push_agy_effort(args: &mut Vec<String>, effort: &str) {
-    match effort.trim() {
-        level @ ("low" | "medium" | "high" | "xhigh" | "max") => {
-            args.push("--effort".into());
-            args.push(level.into());
-        }
-        _ => {}
+/// anything else falls back to the CLI's default rather than failing the launch. A model whose
+/// name already ends in a level, such as `gemini-4-hydrogen-low`, refuses `--effort` ("--effort is
+/// not supported for model"), so for it the level in the name wins and none is passed.
+pub(crate) fn push_agy_effort(args: &mut Vec<String>, model: &str, effort: &str) {
+    if agy_model_has_level(model) {
+        return;
     }
+    if let level @ ("low" | "medium" | "high" | "xhigh" | "max") = effort.trim() {
+        args.push("--effort".into());
+        args.push(level.into());
+    }
+}
+
+/// Whether an `agy` model id names its own effort level, as `agy models` lists them.
+pub(crate) fn agy_model_has_level(model: &str) -> bool {
+    let model = model.trim();
+    ["-low", "-medium", "-high", "-xhigh", "-max"].iter().any(|suffix| model.ends_with(suffix))
 }
 
 /// OpenCode has no effort flag: reasoning effort is a model variant, written `provider/model#variant`.
@@ -907,7 +929,7 @@ fn push_agy_effort(args: &mut Vec<String>, effort: &str) {
 /// A model that already names its own variant keeps it.
 /// A level the model's provider does not offer falls back to the median of the levels it does, because an
 /// unavailable variant stops the run at launch. Providers not listed here pass the level through unchanged.
-fn opencode_model(model: &str, effort: &str) -> String {
+pub(crate) fn opencode_model(model: &str, effort: &str) -> String {
     let (model, effort) = (model.trim(), effort.trim());
     if model.is_empty() || effort.is_empty() || model.contains('#') {
         return model.to_string();
@@ -1257,6 +1279,10 @@ mod tests {
         assert!(high.args.windows(2).any(|pair| pair == ["--effort", "high"]), "{:?}", high.args);
         let ultra = invocation(AgentProvider::Gemini, Mode::Headless, "", "ultra", "SYS", "do it", &bridge, dir.path()).unwrap();
         assert!(!ultra.args.contains(&"--effort".to_string()), "unsupported levels fall back to the CLI default: {:?}", ultra.args);
+        // agy refuses --effort for a model that names its own level, so the name's level wins.
+        let named = invocation(AgentProvider::Gemini, Mode::Headless, "gemini-4-hydrogen-low", "high", "SYS", "do it", &bridge, dir.path()).unwrap();
+        assert!(!named.args.contains(&"--effort".to_string()), "{:?}", named.args);
+        assert!(agy_model_has_level("gemini-4-neon-xhigh") && !agy_model_has_level("gemini-4-neon") && !agy_model_has_level(""));
     }
 
     #[test]

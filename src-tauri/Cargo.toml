@@ -31,6 +31,8 @@ uuid = { version = "1", features = ["v4"] }
 # PTY & OS process control
 portable-pty = "0.9"
 which = "8"
+# OS credential store (macOS Keychain, Windows Credential Manager) for the Gemini API key
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 # Local MCP bridge (loopback HTTP) & bridge client
 axum = "0.8"
 ureq = { version = "3", default-features = false } # bridge talks plain HTTP to 127.0.0.1 only

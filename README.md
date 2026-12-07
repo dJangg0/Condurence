@@ -22,6 +22,8 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 
    On Windows, install `agy` with Google's Windows instructions for the Antigravity CLI.
 
+   You can also sign in from the app: **Settings → Agents** has a tab for each CLI. For Gemini you can either sign in with your Google account through `agy` or save a Gemini API key there instead.
+
 3. **Clone and run** (Terminal on macOS, PowerShell on Windows):
 
    ```bash
@@ -46,7 +48,7 @@ Both platforms need:
 - Node.js 22+ and pnpm (`corepack enable` sets up pnpm)
 - Rust stable, installed with `rustup`
 - git
-- Provider CLIs for the agents you use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`. The Gemini provider runs Google's Antigravity CLI (`agy`), which replaced the Gemini CLI. Condurence wraps the CLIs you are already signed into; it does not call model APIs directly.
+- Provider CLIs for the agents you use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`. The Gemini provider runs Google's Antigravity CLI (`agy`), which replaced the Gemini CLI. Condurence wraps the CLIs you are already signed into; it does not call model APIs directly. The one credential it can keep is an optional Gemini API key, which goes in the OS credential store (macOS Keychain, Windows Credential Manager) and is handed to `agy` as `GEMINI_API_KEY`.
 - Optional: GitHub CLI (`gh`) for the GitHub connection in the header. Sign in from the app, or run `gh auth login` yourself. Condurence reads sign-in state through `gh` and never sees your token.
 
 ### macOS
@@ -230,7 +232,7 @@ Each delegated handoff runs headless in a visible PTY with an injected `report_t
 
 - **Provider adapters:** flags for Claude, Codex, Gemini and OpenCode were checked against each CLI's `--help` output and, for the environment variables, against the CLI sources. No live run against an authenticated subscription has been done yet.
 - **Permissions in delegated runs:** headless Claude uses `--permission-mode acceptEdits`, so shell commands such as test runs may be denied. Headless OpenCode uses `--auto`, and headless Antigravity uses `--dangerously-skip-permissions`, which auto-approve every permission request. Worktree isolation limits the blast radius, but this is a real trust decision.
-- **Gemini sign-in:** Google ended "Sign in with Google" for the Gemini CLI on June 18, 2026, so the Gemini provider now runs `agy`. Sign in by running `agy` once from a terminal. Each `agy` run gets an ephemeral `HOME` whose `.gemini` symlinks your credentials and merges Condurence's MCP bridge into `config/mcp_config.json`, so `plan_tasks` and `delegate_to_*` are available to an Antigravity CEO too. The `HOME` lookup was checked against `agy mcp list`.
+- **Gemini sign-in:** Google ended "Sign in with Google" for the Gemini CLI on June 18, 2026, so the Gemini provider now runs `agy`. Sign in by running `agy` once from a terminal, or from **Settings → Agents → Gemini**, which also takes a Gemini API key. With a key saved, every `agy` run, terminal and model list gets `GEMINI_API_KEY` and `--settings {"modelProvider":"gemini"}`, the per-session switch `agy`'s changelog documents for the Gemini API, and the Google sign-in is not used. Sign-in state comes from `agy usage`. Each `agy` run gets an ephemeral `HOME` whose `.gemini` symlinks your credentials and merges Condurence's MCP bridge into `config/mcp_config.json`, so `plan_tasks` and `delegate_to_*` are available to an Antigravity CEO too. The `HOME` lookup was checked against `agy mcp list`.
 - **Windows:** type-checked for `x86_64-pc-windows-msvc`, but not yet run on a Windows machine. Process-tree teardown uses `taskkill /T` rather than Job Objects, and `.cmd` shims are launched through `cmd.exe`.
 - **Resume:** a resumed run starts a new orchestrator session. The earlier conversation is not carried over, so the orchestrator relies on the summary the runtime gives it. The watchdog counts any terminal output as activity, so an agent that keeps redrawing a spinner while it is hung is not stopped.
 - **Escalation:** the root orchestrator is interactive, so `escalates_to` into the root starts a fresh headless instance of the root's provider with the escalation context.
