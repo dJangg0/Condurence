@@ -4,6 +4,7 @@ import { TerminalPane } from "./TerminalPane";
 import { PaneHandle } from "./PaneHandle";
 import { DiffDetail, FileList } from "./DiffViewer";
 import { events, ipc, newSessionId } from "../lib/ipc";
+import { actionAgent } from "../lib/preferences";
 import type { AgentProvider, FileDiff, RepoGitSettings, WorktreeInfo } from "../types/orchestration";
 import type { PullRequestStatus } from "../types/pulls";
 import { pullButton, type PullAction, type PullButton } from "../lib/pullRequest";
@@ -224,7 +225,15 @@ export function WorkspaceView({
     }
     const id = newSessionId();
     try {
-      await ipc.startAgentTask(id, activePath, "create-pr", base, settings.prPreferences, settings.remote);
+      await ipc.startAgentTask(
+        id,
+        activePath,
+        "create-pr",
+        base,
+        settings.prPreferences,
+        settings.remote,
+        actionAgent("createPr"),
+      );
       onSessionStart({ id, cwd: activePath, label: "Create PR" });
       setNotice({ tone: "info", text: `Claude is creating the PR into ${base}, following the repository's PR preferences.` });
     } catch (error) {
@@ -256,7 +265,7 @@ export function WorkspaceView({
         if (outcome.conflicts.length > 0) {
           // Hand the conflicts to Claude in this workspace. The next Resolve press commits and pushes.
           const id = newSessionId();
-          await ipc.startAgentTask(id, activePath, "resolve", base);
+          await ipc.startAgentTask(id, activePath, "resolve", base, null, null, actionAgent("createPr"));
           onSessionStart({ id, cwd: activePath, label: "Resolve" });
           setNotice({ tone: "error", text: `${outcome.message} Conflicts: ${outcome.conflicts.join(", ")}.` });
         } else {
@@ -276,7 +285,7 @@ export function WorkspaceView({
     if (!activePath) return;
     const id = newSessionId();
     try {
-      await ipc.startAgentTask(id, activePath, "review", base, settings.reviewPreferences);
+      await ipc.startAgentTask(id, activePath, "review", base, settings.reviewPreferences, null, actionAgent("review"));
       onSessionStart({ id, cwd: activePath, label: "Review" });
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
