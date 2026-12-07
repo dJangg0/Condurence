@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn github_urls_give_their_owner_and_repository() {
-        assert_eq!(github_slug("git@github.com:dJangg0/Condurrence.git").as_deref(), Some("dJangg0/Condurrence"));
+        assert_eq!(github_slug("git@github.com:dJangg0/Condurence.git").as_deref(), Some("dJangg0/Condurence"));
         assert_eq!(github_slug("https://github.com/acme/demo").as_deref(), Some("acme/demo"));
         assert_eq!(github_slug("https://github.com/acme/demo.git/").as_deref(), Some("acme/demo"));
     }

@@ -25,8 +25,8 @@ The topology is committed to each repository as `.orchestrator/graph.json`. Runt
 3. **Clone and run** (Terminal on macOS, PowerShell on Windows):
 
    ```bash
-   git clone https://github.com/dJangg0/Condurrence.git
-   cd Condurrence
+   git clone https://github.com/dJangg0/Condurence.git
+   cd Condurence
    pnpm install
    pnpm tauri dev
    ```
