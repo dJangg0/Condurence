@@ -26,7 +26,7 @@ import type { ProviderAuth } from "../types/providers";
 /** The agent, model and effort an action runs with. Null model or effort leaves it to the CLI. */
 export type ActionChoice = { agent: AgentProvider; model: string | null; effort: string | null };
 import type { GitHubAccount, GitHubRepoConnection, GitHubRepoSummary } from "../types/github";
-import type { BranchPull, PullRequestDraft, PullRequestStatus, SyncOutcome } from "../types/pulls";
+import type { BranchPull, PullRequestStatus, SyncOutcome } from "../types/pulls";
 import type { ReviewContextPayload } from "./review";
 import type { Role, RoleInfo, RoleList } from "./roles";
 
@@ -81,8 +81,6 @@ export const ipc = {
     title: string | null = null,
     body: string | null = null,
   ) => invoke<PullRequestStatus>("create_pull_request", { worktreePath, branch, base, remote, title, body }),
-  getPullRequestDraft: (worktreePath: string, branch: string, base: string, remote: string) =>
-    invoke<PullRequestDraft>("get_pull_request_draft", { worktreePath, branch, base, remote }),
   mergePullRequest: (worktreePath: string, branch: string, remote: string) =>
     invoke<PullRequestStatus>("merge_pull_request", { worktreePath, branch, remote }),
   syncWithBase: (worktreePath: string, branch: string, base: string, remote: string) =>

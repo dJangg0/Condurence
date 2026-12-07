@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   changeAction,
   changedPaths,
-  commitMessageFor,
   defaultBranchName,
   prControl,
   runChangeCount,
@@ -51,17 +50,6 @@ describe("changeAction", () => {
 
   it("offers Create PR again once the old PR was closed", () => {
     expect(changeAction({ ...base, pr: pr("CLOSED") })).toBe("create");
-  });
-});
-
-describe("commitMessageFor", () => {
-  it("uses the goal's first line", () => {
-    expect(commitMessageFor("add dark mode\nwith a toggle")).toBe("Agent changes: add dark mode");
-  });
-
-  it("shortens long goals and names the run when there is no goal", () => {
-    expect(commitMessageFor("x".repeat(100))).toHaveLength("Agent changes: ".length + 72);
-    expect(commitMessageFor("   ")).toBe("Agent changes: orchestration run");
   });
 });
 

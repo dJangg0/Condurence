@@ -44,26 +44,3 @@ export function pullButton(pr: PullRequestStatus | null | undefined, base: strin
   }
   return { label: "Merge", action: "merge", tone: "success", hint: `Squash-merge PR #${pr.number}` };
 }
-
-/** What the Create PR form holds. The title and description go to GitHub; the context is added to the description. */
-export type PullRequestFieldValues = {
-  title: string;
-  description: string;
-  context: string;
-};
-
-/** Longest title GitHub's own limit allows, and what the backend refuses above. */
-const TITLE_LIMIT = 256;
-
-/** Why a title cannot be used, or `null` when it can. The backend checks the same rules before anything is pushed. */
-export function pullRequestTitleError(title: string): string | null {
-  const trimmed = title.trim();
-  if (!trimmed) return "The PR needs a title.";
-  if (/[\r\n]/.test(trimmed) || trimmed.length > TITLE_LIMIT) return `A PR title is one line, at most ${TITLE_LIMIT} characters.`;
-  return null;
-}
-
-/** The body a PR is opened with: the description, then the user's extra context when there is some. */
-export function pullRequestBody(description: string, context: string): string {
-  return [description.trim(), context.trim()].filter(Boolean).join("\n\n");
-}

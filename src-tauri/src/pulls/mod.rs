@@ -244,38 +244,6 @@ pub async fn list(gh: Option<&Path>, repo: &Path, remote: &str) -> AppResult<Vec
     parse_list(&output.stdout)
 }
 
-/// The title and description a new PR starts from, read from the branch's commits.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PullRequestDraft {
-    pub title: String,
-    pub body: String,
-}
-
-/// The default title and description for a branch with these commit subjects, oldest first. One commit
-/// names the PR after itself. Several commits take the branch name, and list each subject in the body.
-pub fn draft_from_subjects(branch: &str, subjects: &[&str]) -> PullRequestDraft {
-    match subjects {
-        [only] => PullRequestDraft { title: (*only).to_string(), body: String::new() },
-        _ => PullRequestDraft {
-            title: branch.to_string(),
-            body: subjects.iter().map(|subject| format!("- {subject}")).collect::<Vec<_>>().join("\n"),
-        },
-    }
-}
-
-/// The title and description a new PR of this branch starts from. Reads the branch's commits since the
-/// base, so the draft matches what `gh pr create --fill` would have written.
-pub async fn draft(worktree: &Path, branch: &str, base: &str, remote: &str) -> AppResult<PullRequestDraft> {
-    validate_branch(branch)?;
-    validate_branch(base)?;
-    validate_branch(remote)?;
-    let range = format!("{remote}/{base}..{branch}");
-    let log = git::cmd::run(worktree, &["log", "--reverse", "--format=%s", range.as_str()]).await.unwrap_or_default();
-    let subjects: Vec<&str> = log.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    Ok(draft_from_subjects(branch, &subjects))
-}
-
 /// The most characters a PR title may hold. GitHub accepts longer ones, but a title that long is not a title.
 const PR_TITLE_CHARS: usize = 256;
 
@@ -645,15 +613,21 @@ pub fn task_prompt(task: &str, base: &str, preferences: Option<&str>, remote: Op
             let mut prompt = format!(
                 "Open a pull request for this branch into {base}.\n\
                  1. Run `git status` and `git log --oneline {remote}/{base}..HEAD` to see what the branch holds.\n\
-                 2. Commit any uncommitted changes. Leave out files that should not be committed, such as secrets or build output.\n\
+                 2. Commit any uncommitted changes, with a message that says what the change does. Leave out files that \
+                 should not be committed, such as secrets or build output.\n\
                  3. If the branch has no upstream yet and its name is generic (the base branch, a placeholder such as \
                  `oc/<id>/changes`, or a random workspace name), rename it with `git branch -m` to a short name \
                  that summarizes the changes, like `feat/dark-mode-toggle` or `fix/login-redirect`: a `feat/`, \
                  `fix/`, `refactor/`, `docs/` or `chore/` prefix, lowercase words joined by hyphens, under 40 characters. \
                  Keep the name if it is already descriptive or already pushed.\n\
                  4. Push the branch to `{remote}`, setting its upstream if it has none.\n\
-                 5. Open the PR with `gh pr create --base {base}`. Write the title and description yourself from the \
-                 changes, not from the branch name.\n\
+                 5. Read `git diff {remote}/{base}...HEAD` to understand the change, then open the PR with \
+                 `gh pr create --base {base} --title <title> --body <description>`. You write both, from the diff: \
+                 not from the branch name, the commit subjects or the request that started the work.\n\
+                 - Title: one line under 70 characters, in the imperative, saying what the PR does, like \
+                 `Add a dark mode toggle to settings`.\n\
+                 - Description: one or two sentences on what changed and why, then a short bullet list of the notable \
+                 changes. Mention how it was tested if you know. Plain, readable prose; no headings for a small PR.\n\
                  Do not merge the PR. When it is open, print its URL. If something blocks you, stop and say what."
             );
             if let Some(preferences) = clean_text(preferences) {
@@ -866,16 +840,6 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_names_a_single_commit_after_itself_and_lists_several() {
-        assert_eq!(draft_from_subjects("aatrox", &["Fix login"]), PullRequestDraft { title: "Fix login".into(), body: String::new() });
-        assert_eq!(
-            draft_from_subjects("aatrox", &["Add a", "Add b"]),
-            PullRequestDraft { title: "aatrox".into(), body: "- Add a\n- Add b".into() }
-        );
-        assert_eq!(draft_from_subjects("aatrox", &[]), PullRequestDraft { title: "aatrox".into(), body: String::new() });
-    }
-
-    #[test]
     fn an_action_model_and_effort_become_flags_and_odd_values_are_refused() {
         let args = |provider, model, effort| action_invocation(provider, model, effort, "PROMPT".into()).map(|(args, _)| args);
         assert_eq!(args(AgentProvider::Claude, None, None).unwrap(), vec!["PROMPT"]);
@@ -928,6 +892,7 @@ mod tests {
         assert!(!task_prompt("review", "main", Some("   "), None).unwrap().contains("Repository preferences"));
         let pr = task_prompt("create-pr", "main", Some("Create only one PR."), None).unwrap();
         assert!(pr.contains("gh pr create --base main"));
+        assert!(pr.contains("git diff origin/main...HEAD") && pr.contains("under 70 characters"));
         assert!(pr.contains("## Repository PR preferences") && pr.ends_with("Create only one PR."));
         assert!(!task_prompt("create-pr", "main", None, None).unwrap().contains("PR preferences"));
         let rename = task_prompt("create-pr", "main", None, None).unwrap();
