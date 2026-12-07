@@ -1905,6 +1905,8 @@ async fn a_run_in_a_workspace_lands_its_work_there_and_leaves_no_workspaces_behi
     assert!(!failed, "delegation failed: {text}");
     assert_eq!(first["status"], "completed");
     assert_eq!(first["merge"]["state"], "merged", "{text}");
+    // The accepted work is brought into caitlyn straight away, not only when the root exits.
+    assert_eq!(first["merge"]["landing"]["state"], "landed", "{text}");
     let child = PathBuf::from(first["worktree"].as_str().unwrap());
     let run_folder = repo.canonicalize().unwrap().join(".worktrees/.runs").join(&run_id);
     assert!(child.starts_with(&run_folder), "the child works inside the run's folder: {}", child.display());
@@ -1918,9 +1920,11 @@ async fn a_run_in_a_workspace_lands_its_work_there_and_leaves_no_workspaces_behi
     .await;
     assert!(landed, "the work should land in caitlyn and the run's folder be removed");
 
-    // caitlyn moved forward by a merge of the run's work. The user's own checkout did not change.
+    // caitlyn fast-forwarded to the run's work, as it had no commits of its own since. The user's own
+    // checkout did not change.
     let subject = git_out(&caitlyn, &["log", "-1", "--format=%s"]);
-    assert!(subject.starts_with("Merge the run's work"), "{subject}");
+    assert!(subject.starts_with("Merge "), "{subject}");
+    assert_eq!(git_out(&caitlyn, &["rev-list", "--count", "--merges", &format!("{caitlyn_start}..HEAD")]), "1", "no extra merge commit");
     assert_eq!(git_out(&caitlyn, &["merge-base", "--is-ancestor", &caitlyn_start, "HEAD"]), "");
     assert!(!std::fs::read_to_string(repo.join("README.md")).unwrap().contains("greeting"));
 

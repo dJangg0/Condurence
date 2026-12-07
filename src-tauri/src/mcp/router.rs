@@ -1673,15 +1673,31 @@ impl Router {
     /// a failed merge makes it a failure the caller can read and retry.
     async fn land_isolated_work(&self, run: &RunContext, outcome: Outcome, worktree: &Path, label: &str) -> (Outcome, Value) {
         match self.merge_into_integration(run, worktree, label).await {
-            Ok(MergeOutcome::Merged { branch, commit, into }) => (
-                outcome,
-                json!({
-                    "state": "merged",
-                    "branch": branch,
-                    "commit": commit,
-                    "into": into,
-                }),
-            ),
+            Ok(MergeOutcome::Merged { branch, commit, into }) => {
+                // The work is brought into the workspace the run was started from straight away, so it
+                // shows there while the run goes on, not only once its root exits. When it cannot be
+                // brought in now, it stays on the integration branch and the run's end tries again.
+                let landing = match self.land_run(run, &into).await {
+                    Ok(landed) => landed,
+                    Err(error) => json!({
+                        "state": "kept",
+                        "branch": into,
+                        "into": run.repo_root.to_string_lossy(),
+                        "reason": error.to_string(),
+                    }),
+                };
+                self.log(Some(run), None, "landing", merged(json!({ "task": label }), landing.clone()));
+                (
+                    outcome,
+                    json!({
+                        "state": "merged",
+                        "branch": branch,
+                        "commit": commit,
+                        "into": into,
+                        "landing": landing,
+                    }),
+                )
+            }
             Ok(MergeOutcome::NothingToMerge) => (outcome, json!({ "state": "nothing-to-merge" })),
             Ok(MergeOutcome::Conflict { branch, files }) => {
                 let places = if files.is_empty() {
@@ -2289,39 +2305,11 @@ impl Router {
         }
     }
 
-    /// Merges the run's integration branch into the workspace the run was started from. Nothing is
-    /// changed when there is nothing to land. A merge that conflicts is aborted, so the workspace is
-    /// never left half-merged, and the error names the branch that keeps the work.
+    /// Merges the run's integration branch into the workspace the run was started from. It runs after
+    /// each accepted isolated task and again when the run ends.
     async fn land_run(&self, run: &RunContext, branch: &str) -> AppResult<Value> {
-        let workspace = run.repo_root.as_path();
-        let range = format!("HEAD..{branch}");
-        let ahead = cmd::run(workspace, &["rev-list", "--count", range.as_str()]).await?;
-        if ahead.trim() == "0" {
-            return Ok(json!({ "state": "nothing-to-land", "branch": branch }));
-        }
         let _serial = run.merge_lock.lock().await;
-        let message = format!("Merge the run's work ({branch})");
-        let merge = cmd::raw(workspace, &["merge", "--no-ff", "--no-edit", "-m", message.as_str(), branch]).await?;
-        if merge.status.success() {
-            let commit = cmd::run(workspace, &["rev-parse", "HEAD"]).await?.trim().to_string();
-            return Ok(json!({ "state": "landed", "branch": branch, "commit": commit }));
-        }
-        let conflicted = cmd::run(workspace, &["diff", "--name-only", "--diff-filter=U"])
-            .await
-            .unwrap_or_default();
-        let in_progress = cmd::raw(workspace, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])
-            .await
-            .is_ok_and(|output| output.status.success());
-        if in_progress {
-            let _ = cmd::raw(workspace, &["merge", "--abort"]).await;
-        }
-        let stderr = String::from_utf8_lossy(&merge.stderr);
-        let reason = if !conflicted.trim().is_empty() {
-            format!("it conflicts in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
-        } else {
-            stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("git refused the merge").to_string()
-        };
-        crate::error::bail!("the run's work could not be merged into this workspace because {reason}. It is kept on branch '{branch}'.")
+        land_branch(&run.repo_root, branch).await
     }
 
     pub fn resolve_approval(&self, run_id: &str, edge_id: &str, approved: bool) -> AppResult<()> {
@@ -2948,6 +2936,40 @@ fn relation_label(relation: RelationType) -> &'static str {
         RelationType::Verifies => "verifies",
         RelationType::EscalatesTo => "escalates_to",
     }
+}
+
+/// Merges `branch` into the workspace checked out at `workspace`: a fast-forward when the workspace
+/// has no commits of its own since, a merge commit otherwise. Nothing is changed when there is nothing
+/// to land. A merge git refuses or that conflicts is aborted, so the workspace is never left
+/// half-merged, and the error names the branch that keeps the work.
+async fn land_branch(workspace: &Path, branch: &str) -> AppResult<Value> {
+    let range = format!("HEAD..{branch}");
+    let ahead = cmd::run(workspace, &["rev-list", "--count", range.as_str()]).await?;
+    if ahead.trim() == "0" {
+        return Ok(json!({ "state": "nothing-to-land", "branch": branch }));
+    }
+    let message = format!("Merge the run's work ({branch})");
+    let merge = cmd::raw(workspace, &["merge", "--no-edit", "-m", message.as_str(), branch]).await?;
+    if merge.status.success() {
+        let commit = cmd::run(workspace, &["rev-parse", "HEAD"]).await?.trim().to_string();
+        return Ok(json!({ "state": "landed", "branch": branch, "commit": commit }));
+    }
+    let conflicted = cmd::run(workspace, &["diff", "--name-only", "--diff-filter=U"])
+        .await
+        .unwrap_or_default();
+    let in_progress = cmd::raw(workspace, &["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .await
+        .is_ok_and(|output| output.status.success());
+    if in_progress {
+        let _ = cmd::raw(workspace, &["merge", "--abort"]).await;
+    }
+    let stderr = String::from_utf8_lossy(&merge.stderr);
+    let reason = if !conflicted.trim().is_empty() {
+        format!("it conflicts in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
+    } else {
+        stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("git refused the merge").to_string()
+    };
+    crate::error::bail!("the run's work could not be merged into this workspace because {reason}. It is kept on branch '{branch}'.")
 }
 
 /// The worktree's current commit, or `None` when it has none yet.
@@ -3685,6 +3707,11 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
+    fn head_of(dir: &Path, rev: &str) -> String {
+        let out = std::process::Command::new("git").current_dir(dir).args(["rev-parse", rev]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     #[tokio::test]
     async fn the_diff_stat_shows_work_the_agent_committed_itself() {
         let dir = tempfile::tempdir().unwrap();
@@ -3702,6 +3729,79 @@ mod tests {
         let stat = diff_stat(dir.path(), base.as_deref()).await;
         assert!(stat.contains("app.css"), "the committed change shows: {stat}");
         assert!(stat.contains("extra.css"), "the uncommitted change shows: {stat}");
+    }
+
+    #[tokio::test]
+    async fn accepted_work_lands_in_the_workspace_as_a_fast_forward_when_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+        // The run's integration branch, with an accepted task merged onto it.
+        git_in(repo, &["branch", "integration"]);
+        git_in(repo, &["checkout", "-q", "-b", "agent"]);
+        std::fs::write(repo.join("styles.css"), "body {}\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "agent work"]);
+        git_in(repo, &["checkout", "-q", "integration"]);
+        git_in(repo, &["merge", "-q", "--no-ff", "--no-edit", "agent"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        // The user has an uncommitted edit elsewhere, which landing leaves alone.
+        std::fs::write(repo.join("README.md"), "# demo, edited\n").unwrap();
+
+        let landed = land_branch(repo, "integration").await.unwrap();
+        assert_eq!(landed["state"], "landed");
+        assert_eq!(head_of(repo, "HEAD"), head_of(repo, "integration"), "a fast-forward adds no merge commit");
+        assert!(repo.join("styles.css").exists(), "the work is in the workspace");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "# demo, edited\n");
+
+        let again = land_branch(repo, "integration").await.unwrap();
+        assert_eq!(again["state"], "nothing-to-land", "landing again at the run's end changes nothing");
+    }
+
+    #[tokio::test]
+    async fn work_that_conflicts_with_the_workspace_is_kept_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("app.css"), "a {}\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+        git_in(repo, &["checkout", "-q", "-b", "integration"]);
+        std::fs::write(repo.join("app.css"), "a { color: red }\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "agent"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("app.css"), "a { color: blue }\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "user"]);
+        let before = head_of(repo, "HEAD");
+
+        let error = land_branch(repo, "integration").await.unwrap_err().to_string();
+        assert!(error.contains("app.css") && error.contains("integration"), "{error}");
+        assert_eq!(head_of(repo, "HEAD"), before, "the workspace is unchanged");
+        assert_eq!(std::fs::read_to_string(repo.join("app.css")).unwrap(), "a { color: blue }\n", "no half-merge is left");
+    }
+
+    #[tokio::test]
+    async fn work_overlapping_an_uncommitted_edit_is_kept_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("app.css"), "a {}\n").unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "init"]);
+        git_in(repo, &["checkout", "-q", "-b", "integration"]);
+        std::fs::write(repo.join("app.css"), "a { color: red }\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "agent"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("app.css"), "a { color: blue }\n").unwrap();
+        let before = head_of(repo, "HEAD");
+
+        let error = land_branch(repo, "integration").await.unwrap_err().to_string();
+        assert!(error.contains("integration"), "{error}");
+        assert_eq!(head_of(repo, "HEAD"), before);
+        assert_eq!(std::fs::read_to_string(repo.join("app.css")).unwrap(), "a { color: blue }\n", "the user's edit is untouched");
     }
 
     #[tokio::test]
