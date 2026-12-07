@@ -1,3 +1,5 @@
+import { Settings } from "lucide-react";
+
 type IconProps = { className?: string };
 
 const base = {
@@ -103,12 +105,7 @@ export function ChevronRightIcon({ className }: IconProps) {
 }
 
 export function GearIcon({ className }: IconProps) {
-  return (
-    <svg {...base} className={className}>
-      <circle cx="8" cy="8" r="2.2" />
-      <path d="M6.9 1.5h2.2l.4 1.7 1.2.5 1.5-.9 1.6 1.6-.9 1.5.5 1.2 1.7.4v2.2l-1.7.4-.5 1.2.9 1.5-1.6 1.6-1.5-.9-1.2.5-.4 1.7H6.9l-.4-1.7-1.2-.5-1.5.9-1.6-1.6.9-1.5-.5-1.2-1.7-.4V6.9l1.7-.4.5-1.2-.9-1.5 1.6-1.6 1.5.9 1.2-.5z" />
-    </svg>
-  );
+  return <Settings size={14} strokeWidth={1.5} className={className} aria-hidden />;
 }
 
 export function PlayIcon({ className }: IconProps) {
