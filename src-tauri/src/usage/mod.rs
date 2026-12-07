@@ -162,6 +162,13 @@ impl UsageReader {
             let records = match provider {
                 "claude" => self.claude_sessions(home, window),
                 "codex" => self.codex_sessions(home, window),
+                "opencode" => match opencode_sessions(&opencode_db_path(home), window) {
+                    Some(records) => records,
+                    None => {
+                        row.measured = false;
+                        Vec::new()
+                    }
+                },
                 _ => {
                     row.measured = false;
                     Vec::new()
@@ -422,6 +429,62 @@ fn claude_tokens(usage: &Value) -> Tokens {
         cache_read: count("cache_read_input_tokens"),
         cache_write: count("cache_creation_input_tokens"),
     }
+}
+
+// ---------------------------------------------------------------- OpenCode
+
+/// OpenCode keeps every session in one SQLite database under its XDG data directory
+/// (`~/.local/share/opencode/opencode.db` by default, on every platform).
+pub fn opencode_db_path(home: &Path) -> PathBuf {
+    // Tests pass their own home, so the environment only applies to the real app.
+    #[cfg(not(test))]
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        return dir.join("opencode").join("opencode.db");
+    }
+    home.join(".local").join("share").join("opencode").join("opencode.db")
+}
+
+/// Sessions started in the window, from the totals OpenCode keeps on each session row. Sessions
+/// that never got a reply (all counters zero) are left out, since OpenCode opens many of them.
+///
+/// Returns an empty list when OpenCode has never run here, and `None` when the database exists but
+/// its layout is not one this reader knows, so the meter says "not measured" instead of zero.
+fn opencode_sessions(db: &Path, window: &Window) -> Option<Vec<SessionRecord>> {
+    use rusqlite::{Connection, OpenFlags};
+    if !db.exists() {
+        return Some(Vec::new());
+    }
+    let read = || -> rusqlite::Result<Vec<SessionRecord>> {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let mut statement = conn.prepare(
+            "SELECT directory, time_created, tokens_input, tokens_output, tokens_reasoning, \
+                    tokens_cache_read, tokens_cache_write \
+             FROM session_v2 \
+             WHERE time_created BETWEEN ?1 AND ?2 \
+               AND tokens_input + tokens_output + tokens_reasoning + tokens_cache_read + tokens_cache_write > 0",
+        )?;
+        let count = |value: i64| u64::try_from(value).unwrap_or(0);
+        let rows = statement.query_map(
+            [window.start_ms - WINDOW_SLACK_MS, window.end_ms + WINDOW_SLACK_MS],
+            |row| {
+                Ok(SessionRecord {
+                    cwd: Some(row.get::<_, String>(0)?),
+                    started_ms: Some(row.get(1)?),
+                    tokens: Tokens {
+                        input: count(row.get(2)?),
+                        // Reasoning is billed as output and OpenCode counts it apart from it.
+                        output: count(row.get(3)?) + count(row.get(4)?),
+                        cache_read: count(row.get(5)?),
+                        cache_write: count(row.get(6)?),
+                    },
+                    plan_limit: None,
+                })
+            },
+        )?;
+        rows.collect()
+    };
+    read().ok()
 }
 
 // ---------------------------------------------------------------- Codex CLI
@@ -859,7 +922,8 @@ not json at all
         assert_eq!((claude.sessions, claude.input_tokens), (2, 20), "the session from before the window is left out");
         let codex = rows.iter().find(|row| row.provider == "codex").unwrap();
         assert_eq!((codex.sessions, codex.input_tokens, codex.output_tokens), (2, 10, 4));
-        assert!(!rows.iter().find(|row| row.provider == "opencode").unwrap().measured);
+        let opencode = rows.iter().find(|row| row.provider == "opencode").unwrap();
+        assert!(opencode.measured && opencode.sessions == 0, "no OpenCode database means nothing used, not unmeasured");
     }
 
     #[test]
@@ -967,5 +1031,60 @@ not json at all
         // A different length means the file changed, so it is read again.
         fs::write(home.path().join(".claude.json"), claude_account("a1", "a1").replace("claude_pro", "claude_team")).unwrap();
         assert_eq!(reader.claude_plan_limit(home.path()).unwrap().plan.as_deref(), Some("team"));
+    }
+
+    fn opencode_db(home: &Path, sessions: &[(&Path, i64, [i64; 5])]) {
+        let path = opencode_db_path(home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL,
+               tokens_input INTEGER NOT NULL DEFAULT 0, tokens_output INTEGER NOT NULL DEFAULT 0,
+               tokens_reasoning INTEGER NOT NULL DEFAULT 0, tokens_cache_read INTEGER NOT NULL DEFAULT 0,
+               tokens_cache_write INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        for (i, (cwd, created, [input, output, reasoning, read, write])) in sessions.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![format!("ses_{i}"), cwd.to_string_lossy(), created, input, output, reasoning, read, write],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn opencode_sessions_come_from_its_database_by_directory_and_start_time() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, other) = (home.path().join("repo"), home.path().join("other"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let start = now_ms() - 60_000;
+        opencode_db(
+            home.path(),
+            &[
+                (&repo, start + 1_000, [100, 10, 5, 400, 3]),
+                (&repo, start + 2_000, [0, 0, 0, 0, 0]), // never answered: not a session that used anything
+                (&repo, start - 3_600_000, [999, 999, 0, 0, 0]), // from before the run
+                (&other, start + 1_000, [7, 7, 0, 0, 0]), // another directory
+            ],
+        );
+        let window = Window { cwds: Some(vec![repo.clone()]), start_ms: start, end_ms: now_ms() + 60_000 };
+        let rows = UsageReader::default().measure(home.path(), &["opencode".to_string()], &window);
+        let row = &rows[0];
+        assert!(row.measured);
+        assert_eq!(row.sessions, 1);
+        assert_eq!((row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens), (100, 15, 400, 3));
+    }
+
+    #[test]
+    fn an_opencode_database_of_an_unknown_layout_is_reported_as_not_measured() {
+        let home = tempfile::tempdir().unwrap();
+        let path = opencode_db_path(home.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE session (id TEXT);").unwrap();
+        let window = Window { cwds: None, start_ms: 0, end_ms: now_ms() };
+        let rows = UsageReader::default().measure(home.path(), &["opencode".to_string()], &window);
+        assert!(!rows[0].measured);
     }
 }
